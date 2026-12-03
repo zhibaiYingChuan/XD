@@ -345,24 +345,24 @@ class TestNoUnmeasuredPerformanceNumbers:
 class TestSecurityLevelDescribesBothDirections:
     """安全级别必须分「发送前」与「接收时」两侧说，且与源码一致。"""
 
-    def test_lenient_keeps_blocking_api_key(self):
-        """宽松模式下 API 密钥/身份证/银行卡**仍然阻断**。
+    def test_api_key_redacted_by_default_blocked_only_in_strict(self):
+        """宽松/均衡档 API 密钥打码，严格档才阻断。
 
-        ★ 这是安全底线，不能被描述成「只有明确危险才拦」。
-          原文写「宽松：只有明确的危险才拦（比如删除所有文件的命令）」，
-          会让用户以为宽松模式下自己的 API 密钥会被直接发出去 ——
-          那恰恰是最不能发生的事。
+        ★ 2026-12-04 全局调整（起因：日志 61569 误拦）。
+          旧策略三档全阻断，与产品「取件码」叙事冲突：
+          安全不变量是「明文不外发」，打码同样满足，且不打断对话。
+          严格档保留阻断，给「宁可误拦」的用户一个硬停选择。
         """
         policy_src = _read(SANITIZER_PY)
+        redact = "Action.REDACT.value"
         block = "Action.BLOCK.value"
         for cat in ("api_key", "idcard", "bankcard"):
             m = re.search(rf'"{cat}":\s*\((.*?)\),', policy_src, re.S)
             assert m, f"未在 _POLICY 里找到 {cat} 的策略"
             triple = m.group(1)
-            # 三个位置（宽松/均衡/严格）都必须是 BLOCK
-            assert triple.count(block) == 3, (
-                f"{cat} 的策略不再是三档全阻断：{triple}。"
-                "帮助页正据此描述「宽松也阻断」，改动请同步文案。"
+            assert triple.count(redact) == 2 and triple.count(block) == 1, (
+                f"{cat} 的策略不是「宽松/均衡打码、严格阻断」：{triple}。"
+                "帮助页正据此描述三档差异，改动请同步文案。"
             )
 
     def test_help_separates_request_and_response_sides(self):

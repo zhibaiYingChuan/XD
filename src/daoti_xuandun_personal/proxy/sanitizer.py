@@ -42,16 +42,29 @@ logger = logging.getLogger("xuandun-personal.sanitizer")
 # Action.BLOCK = 阻断（绝不外发）
 # Action.REDACT = 打码（替换为占位符）
 # Action.ALERT = 仅告警（放行但标记）
+#
+# ★★ 2026-12-04 全局调整：请求侧改为「默认打码，严格档才阻断」。
+#   起因：日志 61569 —— 用户最后一条提问里出现了一段 api-key: … 文本，
+#   三档全阻断策略把整轮请求拦下；而这段文本的同一指纹在台账里
+#   最早出现在「工具返回」里（当时只打码），说明它更像工具读到的内容，
+#   不是用户正要外发的真实密钥。
+#
+#   为什么不是只修边界，而是改策略：
+#     · 产品对外叙事是「取件码」—— 密钥留在家，出门只带占位符；
+#     · 安全不变量是「明文绝不外发」，打码同样满足，且不打断对话；
+#     · 旧策略让宽松/均衡/严格在高敏类别上完全一样，三档失去意义；
+#     · 真正需要「停下来」的场景，交给严格档表达。
+#   严格档保留阻断：用户明确选择「宁可误拦也不要冒险」时，仍然硬停。
 _POLICY: Dict[str, Tuple[str, str, str]] = {
-    "api_key":    (Action.BLOCK.value,  Action.BLOCK.value,  Action.BLOCK.value),
-    "idcard":     (Action.BLOCK.value,  Action.BLOCK.value,  Action.BLOCK.value),
-    "bankcard":   (Action.BLOCK.value,  Action.BLOCK.value,  Action.BLOCK.value),
-    "phone":      (Action.PASS.value,  Action.REDACT.value, Action.BLOCK.value),
-    "email":      (Action.PASS.value,  Action.REDACT.value, Action.BLOCK.value),
-    "aws_key":    (Action.BLOCK.value,  Action.BLOCK.value,  Action.BLOCK.value),
-    "private_key":(Action.BLOCK.value,  Action.BLOCK.value,  Action.BLOCK.value),
-    "jwt":        (Action.BLOCK.value,  Action.BLOCK.value,  Action.BLOCK.value),
-    "custom":     (Action.PASS.value,  Action.REDACT.value, Action.BLOCK.value),
+    "api_key":    (Action.REDACT.value, Action.REDACT.value, Action.BLOCK.value),
+    "idcard":     (Action.REDACT.value, Action.REDACT.value, Action.BLOCK.value),
+    "bankcard":   (Action.REDACT.value, Action.REDACT.value, Action.BLOCK.value),
+    "phone":      (Action.PASS.value,   Action.REDACT.value, Action.BLOCK.value),
+    "email":      (Action.PASS.value,   Action.REDACT.value, Action.BLOCK.value),
+    "aws_key":    (Action.REDACT.value, Action.REDACT.value, Action.BLOCK.value),
+    "private_key":(Action.REDACT.value, Action.REDACT.value, Action.BLOCK.value),
+    "jwt":        (Action.REDACT.value, Action.REDACT.value, Action.BLOCK.value),
+    "custom":     (Action.PASS.value,   Action.REDACT.value, Action.BLOCK.value),
 }
 
 # 敏感类型的中文名（UI 展示用）

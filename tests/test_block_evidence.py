@@ -128,24 +128,31 @@ class TestJwtIsNotAFalsePositive:
             "激活码仍被计入 JWT 命中 —— 界面会说「检测到不可外发的令牌」"
         )
 
-    def test_jwt_rule_still_blocks_a_plain_bearer_token(self):
-        """顺带自证：真令牌仍然被拦 —— 证明上一条不是宽松化的产物。"""
+    def test_jwt_rule_still_redacts_a_plain_bearer_token(self):
+        """顺带自证：真令牌仍然被处置 —— 证明上一条不是放宽化的产物。
+
+        ★ 2026-12-04：均衡档改为打码，严格档仍阻断。
+        """
         token = (
             "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
             ".eyJzdWIiOiIxMjM0NSIsIm5hbWUiOiJ0ZXN0In0"
             ".SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
         )
         r = sz.RequestSanitizer(level="balanced").sanitize(token)
-        assert r.action == "block"
+        assert r.action == "redact"
+        assert token not in r.sanitized_text
         assert "jwt" in r.hit_categories
+
+        r_strict = sz.RequestSanitizer(level="strict").sanitize(token)
+        assert r_strict.action == "block", "严格档下裸 JWT 仍必须阻断"
 
 
 class TestBlockedRequestsMustLeaveEvidence:
-    """阻断必须给出可核对的依据。"""
+    """阻断必须给出可核对的依据（严格档）。"""
 
     def test_block_result_carries_evidence_records(self):
         """SanitizeResult 在 BLOCK 时必须带 records（原实现为空）。"""
-        r = sz.RequestSanitizer(level="balanced").sanitize(PLAIN_JWT)
+        r = sz.RequestSanitizer(level="strict").sanitize(PLAIN_JWT)
         assert r.action == "block"
         assert r.records, "阻断结果没有证据记录，界面无从核对"
         assert r.records[0].category == "jwt"
@@ -157,7 +164,7 @@ class TestBlockedRequestsMustLeaveEvidence:
           也会进 CSV 导出。存原文等于开一条泄露通道 ——
           一个「防止数据外泄」的产品自己成了泄露源。
         """
-        r = sz.RequestSanitizer(level="balanced").sanitize(PLAIN_JWT)
+        r = sz.RequestSanitizer(level="strict").sanitize(PLAIN_JWT)
         rec = r.records[0]
         assert PLAIN_JWT not in rec.original, "证据里出现了完整原文"
         assert "…" in rec.original, "证据未做掩码"
@@ -173,7 +180,7 @@ class TestBlockedRequestsMustLeaveEvidence:
         """太短的敏感值不能靠「首尾相接」还原。"""
         short = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV"
         rec = (
-            sz.RequestSanitizer(level="balanced").sanitize(short).records[0]
+            sz.RequestSanitizer(level="strict").sanitize(short).records[0]
         )
         assert short not in rec.original
 

@@ -303,6 +303,14 @@ class Backend:
         except Exception:
             return None
 
+    def sanitize_logs(self, limit=5):
+        """读请求侧处置日志（含打码，不含阻断）。"""
+        try:
+            return self._get(
+                f"/api/logs?limit={limit}&log_type=request_sanitize", timeout=8)
+        except Exception:
+            return None
+
     def log_detail(self, log_id, timeout=8):
         """读单条日志详情（含脱敏记录 / 拦截依据）。"""
         try:
@@ -1268,12 +1276,17 @@ def test_block_end_to_end(page, be: Backend):
     if logs_before is None:
         rec("T10 拦截链路", False, "读不到拦截日志", skip=True)
         return
+    sanitize_before = (be.sanitize_logs(1) or {}).get("total")
+    if sanitize_before is None:
+        rec("T10 处置链路", False, "读不到请求侧处置日志", skip=True)
+        return
 
-    # ── 发起一个必然被拦的请求 ──
+    # ── 发起一个必然被处置的请求 ──
     #   载荷含两个高危项：OpenAI 形态的 Key + AWS Access Key。
-    #   _POLICY 里两者在三档安全级别下都是 BLOCK，
-    #   所以无论用户设的是宽松/均衡/严格，这条都会被拦 ——
-    #   判据不依赖当前安全级别设置。
+    #   ★ 2026-12-04 全局调整后，宽松/均衡档对它们**打码后照常发出**，
+    #     只有严格档才阻断。因此本用例不再假设「一定 403」：
+    #     严格 → 403 阻断；其余 → 200 且原文未到达上游。
+    #     两种处置的共同底线都是「原文没有出门」。
     # ★★ 必须先确认防护真的开着（2026-10-03 修复）
     #   未激活时引擎处于**只读模式**：请求原样转发，不执行任何拦截。
     #   此时发密钥载荷会走到转发阶段，而占位中转站是 .invalid
@@ -1285,7 +1298,7 @@ def test_block_end_to_end(page, be: Backend):
     #   与 T8/T12 同一原则：前置不成立 → SKIP，不记在产品账上。
     real = be.state() or {}
     if real.get("read_only"):
-        rec("T10 敏感信息请求被阻断", True,
+        rec("T10 敏感信息请求被处置", True,
             "跳过：引擎处于只读模式（未激活），本用例前置不成立",
             skip=True)
         return
@@ -1300,58 +1313,101 @@ def test_block_end_to_end(page, be: Backend):
     }
     status, body = be.post_chat(payload, timeout=30)
 
-    # ① 引擎真的拦了 —— 判据读 error.type，不靠状态码猜
+    # ① 引擎真的处置了 —— 判据读 error.type，不靠状态码猜
     err = (body or {}).get("error") or {}
     etype = str(err.get("type") or "")
     blocked = etype == "sensitive_data_blocked"
-    rec("T10 敏感信息请求被阻断", blocked,
-        f"HTTP={status} error.type={etype!r} "
-        f"message={str(err.get('message'))[:80]!r}")
+    level = str(((be.config() or {}).get("guard") or {}).get("security_level") or "")
 
-    if not blocked:
+    if blocked:
+        rec("T10 敏感信息请求被阻断", True,
+            f"HTTP={status}（档位 {level!r}，直接拦下）")
+        treated = True
+    else:
+        rec("T10 敏感信息请求被打码转发", status == 200,
+            f"HTTP={status} error.type={etype!r} 档位={level!r} "
+            f"message={str(err.get('message'))[:80]!r}")
+        treated = status == 200
+
+    if not treated:
         # ★ 中转站不可达 / 未配 Key 等前置不成立时不能算失败 ——
         #   那不是防护失效，是环境问题（与 T8 的处理同一原则）。
-        rec("T10 拦截链路", False,
-            f"未被拦截（HTTP={status}）。若中转站未配置或不可达，"
+        rec("T10 处置链路", False,
+            f"未被处置（HTTP={status}）。若中转站未配置或不可达，"
             f"本用例前置不成立，应改为环境问题而非产品缺陷", skip=True)
         return
 
     # ② 后端计数确实增加了
+    #   ★ 2026-12-04 全局调整：只有严格档的阻断才进「危险」，
+    #     其余档是打码 → 计入「已打码」与「已检查」，不进危险。
     after = (be.state() or {}).get("today") or {}
     a_danger = after.get("danger_count")
     a_total = after.get("total_calls")
-    rec("T10 拦截被计入危险计数",
-        a_danger == b_danger + 1 and a_total == b_total + 1,
-        f"危险 {b_danger}→{a_danger}（期望 +1），"
-        f"总次数 {b_total}→{a_total}（期望 +1）")
+    if blocked:
+        rec("T10 拦截被计入危险计数",
+            a_danger == b_danger + 1 and a_total == b_total + 1,
+            f"危险 {b_danger}→{a_danger}（期望 +1），"
+            f"总次数 {b_total}→{a_total}（期望 +1）")
+    else:
+        rec("T10 打码被计入已检查次数",
+            a_danger == b_danger and a_total == b_total + 1,
+            f"危险 {b_danger}→{a_danger}（期望不变），"
+            f"总次数 {b_total}→{a_total}（期望 +1）")
 
-    # ③ 拦截日志落库，且带上原因
-    logs_after = be.block_logs(3) or {}
-    rec("T10 拦截写入日志",
-        (logs_after.get("total") or 0) > (logs_before or 0),
-        f"block 日志 {logs_before}→{logs_after.get('total')}")
+    # ③ 处置日志落库
+    #   严格档写 block 日志；打码档写 request_sanitize 非 block 日志。
+    if blocked:
+        logs_after = be.block_logs(3) or {}
+        rec("T10 拦截写入日志",
+            (logs_after.get("total") or 0) > (logs_before or 0),
+            f"block 日志 {logs_before}→{logs_after.get('total')}")
+    else:
+        logs_after = be.sanitize_logs(3) or {}
+        rec("T10 打码写入日志",
+            (logs_after.get("total") or 0) > (sanitize_before or 0),
+            f"request_sanitize 日志 {sanitize_before}→{logs_after.get('total')}")
 
     # ── ④ 界面是否如实呈现（这才是本用例的核心）──
     #    必须等轮询把新数据取回来：Dashboard 是 3s 一轮，
     #    刚发完请求立刻读会读到旧值 —— 那是「还没到时候」，
     #    不是界面谎报。判据要等，不该用固定 sleep。
-    try:
-        page.wait_for_function(
-            """(base) => {
-                const el = [...document.querySelectorAll('.kpi')]
-                  .find(x => x.innerText.includes('危险'));
-                if (!el) return false;
-                const n = parseInt(el.innerText.replace(/[^0-9]/g, ''), 10);
-                return Number.isFinite(n) && n > base;
-            }""",
-            arg=b_danger,
-            timeout=15000,
-        )
-        ui_danger_ok = True
-    except Exception:
-        ui_danger_ok = False
-    rec("T10 首页「危险」计数随之上升", ui_danger_ok,
-        f"期望 > {b_danger}" + ("" if ui_danger_ok else "，15s 内界面未更新"))
+    if blocked:
+        try:
+            page.wait_for_function(
+                """(base) => {
+                    const el = [...document.querySelectorAll('.kpi')]
+                      .find(x => x.innerText.includes('危险'));
+                    if (!el) return false;
+                    const n = parseInt(el.innerText.replace(/[^0-9]/g, ''), 10);
+                    return Number.isFinite(n) && n > base;
+                }""",
+                arg=b_danger,
+                timeout=15000,
+            )
+            ui_danger_ok = True
+        except Exception:
+            ui_danger_ok = False
+        rec("T10 首页「危险」计数随之上升", ui_danger_ok,
+            f"期望 > {b_danger}" + ("" if ui_danger_ok else "，15s 内界面未更新"))
+    else:
+        # 打码档：危险计数不变，但「已检查」必须上升
+        try:
+            page.wait_for_function(
+                """(base) => {
+                    const el = [...document.querySelectorAll('.kpi')]
+                      .find(x => x.innerText.includes('已检查'));
+                    if (!el) return false;
+                    const n = parseInt(el.innerText.replace(/[^0-9]/g, ''), 10);
+                    return Number.isFinite(n) && n > base;
+                }""",
+                arg=b_total,
+                timeout=15000,
+            )
+            ui_total_ok = True
+        except Exception:
+            ui_total_ok = False
+        rec("T10 首页「已检查」计数随之上升", ui_total_ok,
+            f"期望 > {b_total}" + ("" if ui_total_ok else "，15s 内界面未更新"))
 
     # ⑤ 日志页能看到这条拦截的摘要
     try:

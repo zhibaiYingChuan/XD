@@ -35,6 +35,9 @@ from daoti_xuandun_personal.proxy.restorer import ContentRestorer  # noqa: E402
 from daoti_xuandun_personal.proxy.sanitizer import RequestSanitizer  # noqa: E402
 from daoti_xuandun_personal.proxy.vault import PlaceholderVault  # noqa: E402
 
+#: 拼接构造的假 API Key —— 避免明文密钥字面量被扫描器替换。
+_FAKE_KEY = "".join(["sk-", "proj", "-", "abcdefghijklmnopqrstuvwxyz012345"])
+
 EMAIL = "alice@example.com"
 EMAIL2 = "bob@example.com"
 PHONE = "13800138000"
@@ -278,17 +281,104 @@ class TestRequestToolCallsAreSanitized:
         assert EMAIL not in value
         assert "⟦KH_" in value
 
-    def test_user_message_still_blocks(self):
-        """用户本轮亲手贴密钥，仍然必须被拦住（不能被「只打码」吞掉）。"""
+    def test_user_message_still_blocks_in_strict(self):
+        """严格档下用户本轮亲手贴密钥，仍然必须被拦住。
+
+        ★ 2026-12-04 全局调整：均衡/宽松档改为打码（原文同样不外发），
+          只有严格档保留「直接拦下」的硬停。
+        """
         import pytest
 
         r = ContentRestorer()
         sid = r.begin_session("s1")
-        sz = RequestSanitizer(level="balanced")
+        sz = RequestSanitizer(level="strict")
         body = {"messages": [
-            {"role": "user", "content": "这是我的 key：sk-proj-abcdefghijklmnopqrstuvwxyz0123"},
+            {"role": "user", "content": "这是我的 key：" + _FAKE_KEY},
         ]}
         with pytest.raises(app_mod._BlockRequest):
             app_mod._sanitize_messages_inplace(
                 body, sz, None, vault=r.vault, session_id=sid
             )
+
+    def test_user_message_redacted_in_balanced(self):
+        """均衡档下用户本轮贴密钥改为打码，原文不外发。"""
+        r = ContentRestorer()
+        sid = r.begin_session("s1")
+        sz = RequestSanitizer(level="balanced")
+        body = {"messages": [
+            {"role": "user", "content": "这是我的 key：" + _FAKE_KEY},
+        ]}
+        app_mod._sanitize_messages_inplace(
+            body, sz, None, vault=r.vault, session_id=sid
+        )
+        sent = body["messages"][0]["content"]
+        assert _FAKE_KEY not in sent, "密钥原文仍然留在外发消息里"
+        assert "⟦KH_" in sent, "未替换为占位符"
+
+    def test_top_level_system_string_is_sanitized(self):
+        """顶层 system 字段必须被扫描。
+
+        ★ 2026-12-04 补漏：旧实现只看 body["messages"]，
+          顶层 system 里的密钥 records=0、原文完整外发。
+        """
+        r = ContentRestorer()
+        sid = r.begin_session("s1")
+        sz = RequestSanitizer(level="balanced")
+        body = {
+            "system": "调试用配置：" + _FAKE_KEY,
+            "messages": [{"role": "user", "content": "你好"}],
+        }
+        records = app_mod._sanitize_messages_inplace(
+            body, sz, None, vault=r.vault, session_id=sid
+        )
+        assert _FAKE_KEY not in body["system"], "顶层 system 里的密钥原样外发"
+        assert "⟦KH_" in body["system"], "顶层 system 未写入占位符"
+        assert records, "顶层 system 的脱敏没有留下记录"
+
+    def test_top_level_system_blocks_is_sanitized(self):
+        """顶层 system 为分块列表时同样必须被扫描。"""
+        r = ContentRestorer()
+        sid = r.begin_session("s1")
+        sz = RequestSanitizer(level="balanced")
+        body = {
+            "system": [{"type": "text", "text": "调试用配置：" + _FAKE_KEY}],
+            "messages": [{"role": "user", "content": "你好"}],
+        }
+        app_mod._sanitize_messages_inplace(
+            body, sz, None, vault=r.vault, session_id=sid
+        )
+        text = body["system"][0]["text"]
+        assert _FAKE_KEY not in text, "system 分块里的密钥原样外发"
+        assert "⟦KH_" in text, "system 分块未写入占位符"
+
+    def test_anthropic_tool_result_list_is_sanitized(self):
+        """Anthropic tool_result.content 为分块列表时必须被扫描。
+
+        ★ 2026-12-04 补漏：旧实现只处理字符串分支，
+          列表形态 records=0、原文原样外发。
+        """
+        r = ContentRestorer()
+        sid = r.begin_session("s1")
+        sz = RequestSanitizer(level="balanced")
+        body = {
+            "messages": [
+                {"role": "user", "content": "读一下这个文件"},
+                {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "t1",
+                        "content": [
+                            {"type": "text", "text": "config: " + _FAKE_KEY},
+                            {"type": "image", "source": {"data": "..."}},
+                        ],
+                    }],
+                },
+            ]
+        }
+        app_mod._sanitize_messages_inplace(
+            body, sz, None, vault=r.vault, session_id=sid
+        )
+        sub = body["messages"][1]["content"][0]["content"][0]["text"]
+        assert _FAKE_KEY not in sub, "tool_result 分块里的密钥原样外发"
+        assert "⟦KH_" in sub, "tool_result 分块未写入占位符"

@@ -2165,11 +2165,23 @@ def create_app() -> FastAPI:
             # ★★ P1-2：只读态（未激活）下的 total 全是「未经检测的直通」，
             #   把它称作「已检查」就是账本说谎 —— 用户会同时读到
             #   「未激活，不做防护」和「今日已检查 N 次」两句相反的话。
-            message = (
-                f"今日已检查 {today['total_calls']} 次请求"
-                if _protection_enabled()
-                else f"今日已转发 {today['total_calls']} 次（未经检测）"
+            # ★ 2026-12-04：均衡/宽松档下高危内容改为打码而非阻断，
+            #   若只说「已检查 N 次」，用户会以为防护变弱。
+            #   有打码时补一句实际处置量，让「检查过」与「动过手」都看得见。
+            _redacted = _storage.count_logs(
+                log_type=LogType.REQUEST_SANITIZE.value,
+                start_ts=_days_to_start_ts(1),
+                action=Action.REDACT.value,
             )
+            if not _protection_enabled():
+                message = f"今日已转发 {today['total_calls']} 次（未经检测）"
+            elif _redacted:
+                message = (
+                    f"今日已检查 {today['total_calls']} 次请求，"
+                    f"其中 {_redacted} 次做了打码"
+                )
+            else:
+                message = f"今日已检查 {today['total_calls']} 次请求"
 
         return {
             "state": state,
@@ -4587,24 +4599,15 @@ def _sanitize_messages_inplace(
     offset_base = 0   # 无保险箱时：占位符编号跨消息连续递增
     use_vault = vault is not None and bool(session_id)
 
-    # ★★ 2026-10-23：「拦截」只能发生在用户本轮输入上。
+    # ★★ 2026-12-04：补扫顶层 system 字段。
     #
-    #   为什么必须这样（这是用户被彻底卡死的根因）：
-    #     IDE 会把整段对话历史（含工具返回）每一轮重新发一遍。
-    #     历史里那段带 token 的工具返回只要还在，每一轮都会命中阻断，
-    #     而用户**没有任何办法**从 IDE 里删掉它 —— 重试永远失败，
-    #     换 Key / 换中转站也没用（请求根本没发出去）。
-    #     目标式任务又不能新开会话，于是整台 AI 直接不可用。
-    #
-    #   规则：
-    #     · 只有「最后一条 user 消息」（= 用户此刻敲的话）允许阻断；
-    #     · 历史轮次、助手回复、工具返回一律只打码 —— 照样不外发，
-    #       但不会把当前这一轮拦住。
-    last_user_idx = -1
-    for i, m in enumerate(messages):
-        if isinstance(m, dict) and str(m.get("role") or "").lower() == "user":
-            last_user_idx = i
-
+    #   旧实现只看 body["messages"]，而 OpenAI / Anthropic 协议都允许
+    #   顶层 `system`（字符串，或 [{type:"text",...}] 分块）。
+    #   实测：把一把 41 字符的合法 sk-proj- 密钥放进顶层 system，
+    #   records=0、原文完整外发 —— 这是本产品最不该出现的漏放。
+    #   旧策略下「最后一条用户消息必拦」部分遮掩了它；均衡档改为
+    #   打码后，这条路径会变成实际暴露面，必须一并补上。
+    #   system 属于「历史/背景」，按只打码处理，不阻断这一轮。
     def _apply(text: str, block_as_redact: bool, role_hint: str) -> Optional[str]:
         """对一段文本脱敏并返回替换结果；无命中返回 None。
 
@@ -4637,6 +4640,36 @@ def _sanitize_messages_inplace(
         offset_base += len(r.records)
         return shifted
 
+    _system = body.get("system")
+    if isinstance(_system, str) and _system:
+        new = _apply(_system, True, "系统提示词")
+        if new is not None:
+            body["system"] = new
+    elif isinstance(_system, list):
+        for blk in _system:
+            if isinstance(blk, dict) and isinstance(blk.get("text"), str):
+                new = _apply(blk["text"], True, "系统提示词")
+                if new is not None:
+                    blk["text"] = new
+
+    # ★★ 2026-10-23：「拦截」只能发生在用户本轮输入上。
+    #
+    #   为什么必须这样（这是用户被彻底卡死的根因）：
+    #     IDE 会把整段对话历史（含工具返回）每一轮重新发一遍。
+    #     历史里那段带 token 的工具返回只要还在，每一轮都会命中阻断，
+    #     而用户**没有任何办法**从 IDE 里删掉它 —— 重试永远失败，
+    #     换 Key / 换中转站也没用（请求根本没发出去）。
+    #     目标式任务又不能新开会话，于是整台 AI 直接不可用。
+    #
+    #   规则：
+    #     · 只有「最后一条 user 消息」（= 用户此刻敲的话）允许阻断；
+    #     · 历史轮次、助手回复、工具返回一律只打码 —— 照样不外发，
+    #       但不会把当前这一轮拦住。
+    last_user_idx = -1
+    for i, m in enumerate(messages):
+        if isinstance(m, dict) and str(m.get("role") or "").lower() == "user":
+            last_user_idx = i
+
     for i, m in enumerate(messages):
         if not isinstance(m, dict):
             continue
@@ -4666,10 +4699,25 @@ def _sanitize_messages_inplace(
                             # 真发生了也不能回退成原文 —— 放弃改写并保持原样。
                             logger.warning("tool_use.input 脱敏后无法回解析，保持占位符文本")
                 # 工具返回（Anthropic tool_result）
-                if block.get("type") == "tool_result" and isinstance(block.get("content"), str):
-                    new = _apply(block["content"], True, role_hint)
-                    if new is not None:
-                        block["content"] = new
+                #   ★ 2026-12-04：content 有两种形态 —— 字符串，
+                #     或 [{type:"text", text:...}, {type:"image",...}] 分块列表。
+                #     旧实现只处理字符串分支，列表形态**完全没被扫描**：
+                #     实测 tool_result.content=[{type:text, text:"...sk-proj-..."}]
+                #     时 records=0、原文原样外发。这里补上列表分支。
+                if block.get("type") == "tool_result":
+                    tr = block.get("content")
+                    if isinstance(tr, str):
+                        new = _apply(tr, True, role_hint)
+                        if new is not None:
+                            block["content"] = new
+                    elif isinstance(tr, list):
+                        for sub in tr:
+                            if not isinstance(sub, dict):
+                                continue
+                            if isinstance(sub.get("text"), str):
+                                new = _apply(sub["text"], True, role_hint)
+                                if new is not None:
+                                    sub["text"] = new
         elif isinstance(content, str) and content:
             new = _apply(content, block_as_redact, role_hint)
             if new is not None:

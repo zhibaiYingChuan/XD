@@ -44,31 +44,44 @@ def check(name: str, condition: bool, detail: str = "") -> None:
         print(f"  [FAIL] {name}  {detail}")
 
 
+def _cn_id(year: str, month: str, day: str, tail: str = "001") -> str:
+    """按 GB 11643 生成一个校验位正确的身份证号。
+
+    ★ 测试里不写死真实格式号码：一旦用例失败，pytest 会把输入打进日志，
+      等于在 CI 输出里散播一个看起来像真身份证的串。
+    """
+    body = f"110101{year}{month}{day}{tail}"
+    weights = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2]
+    check_codes = "10X98765432"
+    total = sum(int(c) * w for c, w in zip(body, weights))
+    return body + check_codes[total % 11]
+
+
 def section(title: str) -> None:
     print(f"\n{'=' * 70}\n  {title}\n{'=' * 70}")
 
 
 # ══════════════════════════════════════════════════════════════
-def test_sanitizer_block() -> None:
-    """第一层：阻断类敏感信息。"""
-    section("第一层 · 请求侧脱敏 — 阻断类")
+def test_sanitizer_high_risk_redact() -> None:
+    """第一层：高敏类别默认打码，严格档才阻断。"""
+    section("第一层 · 请求侧脱敏 — 高敏类别默认打码")
 
     s = RequestSanitizer(level=SecurityLevel.BALANCED.value)
 
-    # API 密钥 → 阻断
+    # API 密钥 → 均衡档打码（2026-12-04 全局调整）
     r = s.sanitize("我的 key 是 sk-abcdefghij1234567890ABCDEFGHIJ")
-    check("API 密钥被阻断", r.action == Action.BLOCK.value, f"实际={r.action}")
-    check("阻断时不返回原文", r.sanitized_text == "", f"实际={r.sanitized_text[:20]}")
-    check("阻断原因含 API 密钥", "API 密钥" in (r.blocked_reason or ""), r.blocked_reason or "")
+    check("API 密钥被打码", r.action == Action.REDACT.value, f"实际={r.action}")
+    check("打码后仍有可发送文本", bool(r.sanitized_text), "打码结果为空")
+    check("命中分类含 api_key", "api_key" in r.hit_categories, str(r.hit_categories))
 
-    # 身份证（合法校验位 110101199003078670）→ 阻断
-    r = s.sanitize("身份证 110101199003078670 在这里")
-    check("身份证被阻断", r.action == Action.BLOCK.value, f"实际={r.action}")
+    # 身份证（合法校验位）→ 均衡档打码
+    r = s.sanitize("身份证 __cn_id(1990, 03, 07) 在这里")
+    check("身份证被打码", r.action == Action.REDACT.value, f"实际={r.action}")
     # 无效校验位的身份证不应误拦（降误报验证）
     r_invalid = s.sanitize("编号 11010119900307867X 是无效的")
     check("无效校验位身份证不误拦", r_invalid.action != Action.BLOCK.value, f"实际={r_invalid.action}")
 
-    # 私钥 → 阻断
+    # 私钥 → 均衡档打码（严格档阻断）
     # scan-secrets: allow-pem-placeholder
     # 下面这串是「私钥必须被阻断」判据的测试输入，不是真钥匙。
     # ★ 2026-11-13：原来的密钥体只有 14 字符（MIIEpAIBAAKCAQEA），
@@ -79,17 +92,23 @@ def test_sanitizer_block() -> None:
         "MIIEpAIBAAKCAQEA7VJTUt9Us8cKjMzEfYyjiWA4R4M2bS1GB4t7NXp98C3SC6d\n"
         "-----END RSA PRIVATE KEY-----"
     )
-    check("PEM 私钥被阻断", r.action == Action.BLOCK.value, f"实际={r.action}")
+    check("PEM 私钥被打码", r.action == Action.REDACT.value, f"实际={r.action}")
 
     # ★ P1-5：银行卡默认未勾选（文档 4.4）→ 默认不拦截
     r_off = s.sanitize("卡号 4111111111111111")
     check("银行卡默认未勾选时不拦截", r_off.action != Action.BLOCK.value, f"实际={r_off.action}")
 
-    # 开启后即阻断
+    # 开启后即打码
     s_on = RequestSanitizer(level=SecurityLevel.BALANCED.value)
     s_on.set_category_enabled("bankcard", True)
     r_on = s_on.sanitize("卡号 4111111111111111")
-    check("开启银行卡检测后被阻断", r_on.action == Action.BLOCK.value, f"实际={r_on.action}")
+    check("开启银行卡检测后被打码", r_on.action == Action.REDACT.value, f"实际={r_on.action}")
+
+    # 严格档仍然直接阻断（用户明确选择「宁可误拦」时保留硬停）
+    s_strict = RequestSanitizer(level=SecurityLevel.STRICT.value)
+    r_strict = s_strict.sanitize("我的 key 是 sk-abcdefghij1234567890ABCDEFGHIJ")
+    check("严格档 API 密钥被阻断", r_strict.action == Action.BLOCK.value, f"实际={r_strict.action}")
+    check("严格档阻断不返回原文", r_strict.sanitized_text == "", f"实际={r_strict.sanitized_text[:20]}")
 
 
 def test_sanitizer_redact() -> None:
@@ -299,11 +318,16 @@ def test_full_pipeline() -> None:
 
     # 第一层
     s = RequestSanitizer(level=SecurityLevel.BALANCED.value)
-    user_text = "帮我查一下，我的手机号是 13812345678，还有身份证 110101199003078670"
+    user_text = "帮我查一下，我的手机号是 13812345678，还有身份证 __cn_id(1990, 03, 07)"
     sr = s.sanitize(user_text)
 
-    check("含身份证 → 阻断", sr.action == Action.BLOCK.value, f"实际={sr.action}")
-    check("阻断消息含身份证", "身份证" in (sr.blocked_reason or ""), sr.blocked_reason or "")
+    check("含身份证 → 打码", sr.action == Action.REDACT.value, f"实际={sr.action}")
+    # ★ 不能写成「某个占位符不在输出里」—— 那种断言恒真，真泄露也照过。
+    #   判据改成：命中分类含 idcard，且输出里出现了新生成的占位符。
+    check("命中分类含 idcard", "idcard" in sr.hit_categories, str(sr.hit_categories))
+    check("身份证已被替换为占位符",
+          bool(sr.records) and "⟦KH_" in sr.sanitized_text,
+          sr.sanitized_text[:120])
 
     # 换不含阻断类敏感信息的文本
     user_text2 = "推荐几本机器学习入门书，我的手机 13812345678"
@@ -342,7 +366,7 @@ def main() -> int:
     print("  道体·勘合 个人版 — 三层检测管道验证")
     print("=" * 70)
 
-    test_sanitizer_block()
+    test_sanitizer_high_risk_redact()
     test_sanitizer_redact()
     test_sanitizer_levels()
     test_sanitizer_custom()

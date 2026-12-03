@@ -500,31 +500,47 @@ class TestToolResultCredentialsAreRedacted:
         assert JWT_SAMPLE not in content, "打码后原文仍在请求体里"
         assert "⟦KH_" in content, "没有写入占位符，中转站仍能看到原文"
 
-    def test_user_message_still_blocks(self):
-        """反向自证：用户自己贴 JWT 仍要拦，且拦得住。
+    def test_user_message_blocks_in_strict(self):
+        """反向自证：严格档下用户自己贴 JWT 仍要拦，且拦得住。
 
         ★ 这条是关键 —— 只测「工具返回放行」的话，
           把阻断逻辑整个删掉也能通过。
+        ★ 2026-12-04 全局调整：均衡档改为打码（原文同样不外发），
+          只有严格档保留「直接拦下」。
         """
         from daoti_xuandun_personal.proxy import app as app_mod
 
         try:
-            app_mod._sanitize_messages_inplace(_messages("user"), _sz())
+            app_mod._sanitize_messages_inplace(_messages("user"), _sz("strict"))
         except app_mod._BlockRequest as e:
             assert "JWT" in e.reason
             return
         raise AssertionError(
-            "用户自己贴 JWT 不再被拦 —— 修可用性修成了漏放"
+            "严格档下用户自己贴 JWT 不再被拦 —— 修可用性修成了漏放"
         )
 
-    def test_flag_is_opt_in(self):
-        """默认行为不变：不传 block_as_redact 时 JWT 仍是阻断。"""
-        r = _sz().sanitize(JWT_SAMPLE)
-        assert r.action == "block", "默认策略被意外改成了打码"
+    def test_user_message_redacts_in_balanced(self):
+        """均衡档下用户自己贴 JWT 改为打码，原文不外发。"""
+        from daoti_xuandun_personal.proxy import app as app_mod
 
-        r2 = _sz().sanitize(JWT_SAMPLE, block_as_redact=True)
+        body = _messages("user")
+        app_mod._sanitize_messages_inplace(body, _sz("balanced"))
+        content = body["messages"][0]["content"]
+        assert JWT_SAMPLE not in content, "均衡档下 JWT 原文仍被外发"
+        assert "⟦KH_" in content, "未替换为占位符"
+
+    def test_flag_is_opt_in(self):
+        """默认行为：严格档阻断；传 block_as_redact 时可降级为打码。"""
+        r = _sz("strict").sanitize(JWT_SAMPLE)
+        assert r.action == "block", "严格档默认策略被意外改成了打码"
+
+        r2 = _sz("strict").sanitize(JWT_SAMPLE, block_as_redact=True)
         assert r2.action == "redact", "显式降级后仍返回阻断"
         assert JWT_SAMPLE not in r2.sanitized_text
+
+        r3 = _sz("balanced").sanitize(JWT_SAMPLE)
+        assert r3.action == "redact", "均衡档应为打码"
+        assert JWT_SAMPLE not in r3.sanitized_text
 
     def test_tool_result_email_also_redacted(self):
         from daoti_xuandun_personal.proxy import app as app_mod
@@ -581,8 +597,8 @@ class TestHistoryNeverDeadlocksTheConversation:
         assert JWT_SAMPLE not in body["messages"][2]["content"]
         assert "⟦KH_" in body["messages"][2]["content"]
 
-    def test_last_user_message_still_blocks(self):
-        """★ 反向自证：本轮输入里的 token 仍然要拦。"""
+    def test_last_user_message_blocks_in_strict(self):
+        """★ 反向自证：严格档下本轮输入里的 token 仍然要拦。"""
         from daoti_xuandun_personal.proxy import app as app_mod
 
         body = {"messages": [
@@ -591,13 +607,27 @@ class TestHistoryNeverDeadlocksTheConversation:
             {"role": "user", "content": f"帮我看看这个 {JWT_SAMPLE}"},
         ]}
         try:
-            app_mod._sanitize_messages_inplace(body, _sz())
+            app_mod._sanitize_messages_inplace(body, _sz("strict"))
         except app_mod._BlockRequest as e:
             assert e.context == "用户提问"
             return
         raise AssertionError(
-            "本轮输入里的 JWT 不再被拦 —— 用户会在不知情下外发凭证"
+            "严格档下本轮输入里的 JWT 不再被拦 —— 用户会在不知情下外发凭证"
         )
+
+    def test_last_user_message_redacts_in_balanced(self):
+        """均衡档下本轮输入里的 token 改为打码，原文不外发。"""
+        from daoti_xuandun_personal.proxy import app as app_mod
+
+        body = {"messages": [
+            {"role": "user", "content": "你好"},
+            {"role": "assistant", "content": "你好"},
+            {"role": "user", "content": f"帮我看看这个 {JWT_SAMPLE}"},
+        ]}
+        app_mod._sanitize_messages_inplace(body, _sz("balanced"))
+        content = body["messages"][2]["content"]
+        assert JWT_SAMPLE not in content, "均衡档下 JWT 原文仍被外发"
+        assert "⟦KH_" in content, "未替换为占位符"
 
 
 class TestBlockedMessageTellsTheUserWhatHappened:

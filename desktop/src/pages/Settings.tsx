@@ -58,26 +58,22 @@ const SECURITY_LEVELS: Array<{
   title: string;
   desc: string;
 }> = [
-  // ★ 2026-10-20 全面校对：这三句此前与实际策略不符。
-  //   · 宽松原本写「仅拦截明确危险（如 rm -rf）」——
-  //     但 rm -rf 出现在正文/代码块里是**只记录、不拦**（dangerous_content），
-  //     而 API 密钥/身份证/银行卡在宽松档依然是**直接阻断**。
-  //   · 均衡原本写「危险响应告警」—— 实际高危响应在均衡档是**直接阻断**。
-  //   现在按 sanitizer._POLICY 与 verifier._threshold_for_level 逐档照实写。
+  // ★ 2026-12-04 全局调整：请求侧改为「默认打码，严格档才阻断」。
+  //   这三句按 sanitizer._POLICY 逐档照实写；不要再写成「三档都拦」。
   {
     value: 'lenient',
     title: '宽松',
-    desc: 'API 密钥、身份证、银行卡照样直接拦下；手机号、邮箱原样发出去。中转站返回的危险内容只提示、不拦。',
+    desc: '密钥、身份证、银行卡打码后发出；手机号、邮箱原样发出去。中转站返回的危险内容只提示、不拦。',
   },
   {
     value: 'balanced',
     title: '均衡（推荐）',
-    desc: 'API 密钥、身份证、银行卡直接拦下；手机号、邮箱自动打码。中转站返回的危险内容直接拦下，可疑的只提示。',
+    desc: '密钥、身份证、银行卡、手机号、邮箱都打码后发出。中转站返回的危险内容直接拦下，可疑的只提示。',
   },
   {
     value: 'strict',
     title: '严格',
-    desc: '手机号、邮箱也一并拦下；中转站返回的可疑内容同样拦。误报会明显变多。',
+    desc: '上面这些在发出前直接拦下；中转站返回的可疑内容同样拦。误报会明显变多。',
   },
 ];
 
@@ -1111,7 +1107,7 @@ export default function Settings() {
           <div>
             <div className="switch-label">{t('发送前打码')}</div>
             <div className="switch-desc">
-              {t('发出去之前自动遮住 API 密钥、手机号等，回答回来后自动还原成原文')}
+              {t('发出去之前自动把 API 密钥、手机号等换成占位符，回答回来后自动还原成原文')}
             </div>
           </div>
           <label className="switch">

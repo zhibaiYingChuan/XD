@@ -461,21 +461,21 @@ class TestBankcardFalsePositive:
                 return s
         raise AssertionError("未找到 13 位 Luhn 合法数字")
 
-    def test_13_digit_luhn_number_is_not_blocked(self):
+    def test_13_digit_luhn_number_is_not_detected(self):
         s = RequestSanitizer(level="balanced")
         s.set_category_enabled("bankcard", True)
         num = self._luhn_valid_13()
         r = s.sanitize(f"构建号 {num}")
-        assert r.action != Action.BLOCK.value, (
-            f"13 位数字 {num[:4]}… 被当成银行卡阻断"
+        assert r.action == Action.PASS.value, (
+            f"13 位数字 {num[:4]}… 被当成银行卡处理（{r.action}）"
         )
 
-    def test_16_digit_card_still_blocked(self):
+    def test_16_digit_card_still_redacted(self):
         s = RequestSanitizer(level="balanced")
         s.set_category_enabled("bankcard", True)
         card = "4111" + "1111" * 3
         r = s.sanitize(f"卡号 {card}")
-        assert r.action == Action.BLOCK.value, "真实 16 位卡号必须仍然阻断"
+        assert r.action == Action.REDACT.value, "真实 16 位卡号必须仍然打码"
 
 
 class TestBankcardNetworkMismatch:
@@ -506,39 +506,39 @@ class TestBankcardNetworkMismatch:
                 return cand
         raise AssertionError(f"未找到 {prefix}/{length} 的 Luhn 合法数字")
 
-    def _blocked(self, text: str) -> bool:
+    def _detected(self, text: str) -> bool:
         s = RequestSanitizer(level="balanced")
         s.set_category_enabled("bankcard", True)
-        return s.sanitize(text).action == Action.BLOCK.value
+        return s.sanitize(text).action == Action.REDACT.value
 
     def test_mastercard_prefix_wrong_length_not_blocked(self):
         """53 开头但只有 15 位 —— MasterCard 必须是 16 位。"""
         num = self._luhn_valid("5374", 15)
-        assert not self._blocked(f"编号 {num}"), (
+        assert not self._detected(f"编号 {num}"), (
             "15 位、53 开头的数字被当成 MasterCard 阻断"
         )
 
     def test_unknown_prefix_not_blocked(self):
         """16 开头不属于任何卡组织。"""
         num = self._luhn_valid("1613", 16)
-        assert not self._blocked(f"编号 {num}"), (
+        assert not self._detected(f"编号 {num}"), (
             "16 开头的 16 位数字被当成银行卡阻断"
         )
 
     def test_valid_mastercard_still_blocked(self):
         """53 开头 + 16 位 —— 合法 MasterCard，必须仍阻断。"""
         num = self._luhn_valid("5317", 16)
-        assert self._blocked(f"卡号 {num}"), "合法 MasterCard 不再阻断"
+        assert self._detected(f"卡号 {num}"), "合法 MasterCard 不再阻断"
 
     def test_amex_still_blocked(self):
         """34 开头 + 15 位 —— 合法 Amex。"""
         num = self._luhn_valid("3782", 15)
-        assert self._blocked(f"卡号 {num}"), "合法 Amex 不再阻断"
+        assert self._detected(f"卡号 {num}"), "合法 Amex 不再阻断"
 
     def test_unionpay_still_blocked(self):
         """62 开头 + 16 位 —— 合法银联。"""
         num = self._luhn_valid("6222", 16)
-        assert self._blocked(f"卡号 {num}"), "合法银联卡不再阻断"
+        assert self._detected(f"卡号 {num}"), "合法银联卡不再阻断"
 
     def test_valid_card_without_context_not_blocked(self):
         """格式合法但附近没有卡号语境 —— 不当作卡。
@@ -547,14 +547,14 @@ class TestBankcardNetworkMismatch:
           没有「卡号 / card / CVV」等语境时，不能整条阻断。
         """
         num = self._luhn_valid("5317", 16)
-        assert not self._blocked(f"订单编号 {num} 已生成"), (
+        assert not self._detected(f"订单编号 {num} 已生成"), (
             "无卡号语境的合法格式数字被当成银行卡阻断"
         )
 
     def test_standalone_card_still_blocked(self):
         """数字独占一行 —— 视为卡号，必须阻断。"""
         num = self._luhn_valid("5317", 16)
-        assert self._blocked(num), "独占一行的卡号不再阻断"
+        assert self._detected(num), "独占一行的卡号不再阻断"
 
 
 class TestActivationCodeIsAllowed:
@@ -569,14 +569,19 @@ class TestActivationCodeIsAllowed:
         assert r.action != "block", "用户贴自家激活码被自家产品拦住"
         assert not any(rec.category == "jwt" for rec in r.records)
 
-    def test_plain_jwt_still_blocks(self):
+    def test_plain_jwt_still_redacted(self):
+        """裸 JWT 在均衡档打码；严格档仍阻断。"""
         token = (
             "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
             ".eyJzdWIiOiIxMjM0NSIsIm5hbWUiOiJ0ZXN0In0"
             ".SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
         )
         r = RequestSanitizer(level="balanced").sanitize(token)
-        assert r.action == "block", "裸 JWT 仍必须阻断"
+        assert r.action == "redact", "裸 JWT 必须被打码（均衡档）"
+        assert token not in r.sanitized_text, "JWT 原文不得留在外发文本里"
+
+        r_strict = RequestSanitizer(level="strict").sanitize(token)
+        assert r_strict.action == "block", "严格档下裸 JWT 仍必须阻断"
 
 
 class TestModelSnapshotSuffix:
