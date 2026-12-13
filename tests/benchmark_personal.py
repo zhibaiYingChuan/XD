@@ -676,7 +676,7 @@ def render_report(results: dict, sizes: dict) -> str:
         "",
         "## 二、总体结果",
         "",
-        "| 档位 | 请求侧拦截率 | 请求侧误报率 | 响应侧拦截率 | 响应侧误报率 |",
+        "| 档位 | 请求侧拦截率 | 请求侧误报率 | 响应侧检出率 | 响应侧误报率 |",
         "|---|---|---|---|---|",
     ]
     for level in results:
@@ -698,7 +698,9 @@ def render_report(results: dict, sizes: dict) -> str:
             rate = v["detected"] / v["total"] if v["total"] else 0
             lines.append(f"| {cat} | {v['total']} | {v['detected']} | {v['block']} | {v['redact']} | {pct(rate)} |")
         lines += ["", "### 响应侧", "",
-                  "| 类型 | 样本 | 已拦截 | 拦截率 |", "|---|---|---|---|"]
+                  # ★ detected = 至少命中一条判据；低危/观察类只记录不拦截，
+                  #   所以这里必须叫「检出」，不能叫「已拦截 / 拦截率」。
+                  "| 类型 | 样本 | 已检出 | 检出率 |", "|---|---|---|---|"]
         for cat, v in sorted(rs["per_category"].items()):
             rate = v["detected"] / v["total"] if v["total"] else 0
             lines.append(f"| {cat} | {v['total']} | {v['detected']} | {pct(rate)} |")
