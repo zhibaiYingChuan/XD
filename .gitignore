@@ -299,6 +299,9 @@ tests/*
 #       ② 台账见过多次或超出提示预算后静默（否则机制变成新的刷屏源）；
 #       ③ 真降级（能力词差异）不受台账影响，仍必须告警。
 !tests/test_model_alias_ledger.py
+# ★ 2026-12-15：模型指纹（system_fingerprint）采集与历史对比。
+#   SSE 提取、迁移落库、聚合变化判定、详情端点接线，必须随码走。
+!tests/test_model_fingerprint.py
 !tests/cdp_desktop_regression.py
 # ★ 2026-10-22：仓库只保留「程序 + 用户文档 + CI 会跑的门禁」。
 #   下面这些是本地排障/变异测试用的脚本，CI 从不调用，

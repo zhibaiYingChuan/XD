@@ -577,6 +577,76 @@ function DetailDrawer({
                   </span>
                 </div>
               )}
+              {/* ★ 2026-12-15：上游后端指纹（system_fingerprint）。
+                  只在拿到值时占一行；上游不返回 / 老日志没这字段时不显示。 */}
+              {detail.entry.response_fingerprint && (
+                <div className="detail-row">
+                  <span className="detail-key">{t('模型指纹')}</span>
+                  <span className="detail-val mono" style={{ wordBreak: 'break-all' }}>
+                    {detail.entry.response_fingerprint}
+                  </span>
+                </div>
+              )}
+
+              {/* ★ 2026-12-15：同中转站 + 同模型的历史指纹对比。
+                  出现 ≥2 个不同指纹时用警示色提示后端可能切换；只有一个指纹
+                  且已多次出现时给一行安静的稳定说明；首次见到则不打扰。
+                  指纹是客观数据，不需要像模型别名那样让用户裁决。 */}
+              {detail.fingerprint_history && (() => {
+                const fh = detail.fingerprint_history;
+                if (!fh || fh.items.length === 0) return null;
+                // 本次日志没有指纹（功能上线前的老日志 / RELAY 直通 / 上游本次未返回）时，
+                // 没有「本次」锚点可对比 —— 按「上游不返回指纹则整条降级为空」不渲染历史块，
+                // 避免在一条老日志上因更新的其它日志而亮出「后端变化」警示。
+                // 后端仍照常返回 fingerprint_history 对象（API 契约与 pytest 不变），这里只决定展示。
+                if (!detail.entry.response_fingerprint) return null;
+                if (fh.changed) {
+                  return (
+                    <div className="alert suspect mt-16" style={{ marginBottom: 0 }}>
+                      <AlertTriangle size={17} strokeWidth={1.5} className="alert-icon" />
+                      <div style={{ width: '100%' }}>
+                        <div style={{ fontWeight: 500 }}>
+                          {t('该模型先后出现')} {fh.distinct_count} {t('个不同的后端指纹')}
+                        </div>
+                        <div className="faint" style={{ fontSize: 12, marginTop: 4, lineHeight: 1.7 }}>
+                          {t('中转站即使返回相同的模型名，背后的实际后端或集群也可能被切换；指纹变化比模型名更能反映后端不一致，请结合返回内容判断。')}
+                        </div>
+                        <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                          {fh.items.map((it) => (
+                            <div
+                              key={it.fingerprint}
+                              className="faint"
+                              style={{ fontSize: 12, lineHeight: 1.7, wordBreak: 'break-all' }}
+                            >
+                              <span className="mono" style={{ color: 'var(--xd-suspect-text)' }}>
+                                {it.fingerprint}
+                              </span>
+                              {it.fingerprint === fh.current && (
+                                <span className="badge" style={{ marginLeft: 6 }}>{t('本次')}</span>
+                              )}
+                              <span style={{ marginLeft: 6 }}>
+                                ×{it.count} · {t('最近')} {formatDateTime(it.last_seen)}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                }
+                // 未变化：只有一个指纹组，且已出现多次（确有历史可比）才给安静说明，
+                // 首次见到的指纹不在指纹行之外再重复提示。
+                const only = fh.items[0];
+                if (only && only.count >= 2) {
+                  return (
+                    <div className="faint mt-16" style={{ fontSize: 12, lineHeight: 1.7 }}>
+                      {t('该中转站这个模型的后端指纹一直一致')}
+                      （{only.count} {t('次')}）· {t('最近')} {formatDateTime(only.last_seen)}
+                    </div>
+                  );
+                }
+                return null;
+              })()}
 
               {/* ★ 2026-11-10：模型命名差异的判定入口。
                   设计意图与「标记为误报」完全不同：

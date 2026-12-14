@@ -1543,6 +1543,9 @@ def create_app() -> FastAPI:
                     model, findings, payload, session_id, redaction_records,
                     text_preview=content,
                     response_model=str(payload.get("model") or ""),
+                    response_fingerprint=str(
+                        payload.get("system_fingerprint") or ""
+                    ),
                 )
                 _record_reputation(domain, Action.BLOCK.value, latency_ms, content,
                                    categories=_finding_categories(findings))
@@ -1563,6 +1566,9 @@ def create_app() -> FastAPI:
             model, findings, payload, session_id, redaction_records,
             text_preview=content,
             response_model=str(payload.get("model") or ""),
+            response_fingerprint=str(
+                payload.get("system_fingerprint") or ""
+            ),
         )
         _record_reputation(domain, action, latency_ms, content,
                            categories=_finding_categories(findings))
@@ -1617,6 +1623,9 @@ def create_app() -> FastAPI:
             #   但只有在「流正常结束」分支才会被赋值 —— 提前初始化，
             #   否则被阻断 / 客户端断开时会抛 NameError，把收尾整段跳过。
             sse_model = ""
+            # ★ 2026-12-15：上游后端指纹同理提前初始化，中期阻断 / 断连时
+            #   finally 落库不至于 NameError；拿不到就保持空串。
+            sse_fingerprint = ""
             # 跨 chunk 的 SSE 文本缓冲：只转发**完整帧**，
             # 被 chunk 边界切断的占位符会在残留缓冲里拼回完整后再还原。
             pending = ""
@@ -1730,6 +1739,8 @@ def create_app() -> FastAPI:
                 if not state["blocked"]:
                     full = "".join(collected)
                     sse_text, sse_tools, sse_model = _extract_sse_frames(full)
+                    # ★ 2026-12-15：从原始 SSE 文本提取后端指纹（仅展示对比，不参与检测）。
+                    sse_fingerprint = _extract_system_fingerprint(full)
                     # ★ 2026-10-23：凭证来源判定（原始响应，未还原占位符）
                     findings.extend(
                         _check_response_credentials(sse_text, session_id))
@@ -2003,6 +2014,7 @@ def create_app() -> FastAPI:
                         model, findings, None, session_id, redaction_records,
                         text_preview=readable,
                         response_model=sse_model,
+                        response_fingerprint=sse_fingerprint,
                     )
                     _record_reputation(domain, action, latency_ms, readable,
                                        categories=_finding_categories(findings))
@@ -2311,6 +2323,18 @@ def create_app() -> FastAPI:
                     },
                 }
                 if ep else None
+            ),
+            # ★ 2026-12-15：同中转站 + 同模型的历史后端指纹序列。
+            #   本次指纹已由 entry.to_dict() 的 response_fingerprint 带出，
+            #   这里只补历史聚合；模型键优先用上游实际返回名，缺省退回请求名。
+            "fingerprint_history": (
+                _storage.fingerprint_history(
+                    entry.relay_domain,
+                    entry.response_model or entry.model,
+                    entry.response_fingerprint,
+                )
+                if (entry.response_model or entry.model)
+                else None
             ),
         }
 
@@ -4181,6 +4205,24 @@ def _sse_error_frame(error_type: str, message: str) -> bytes:
     ).encode("utf-8")
 
 
+def _extract_system_fingerprint(sse_text: str) -> str:
+    """从 SSE 原始文本取上游后端指纹（OpenAI 兼容 chunk 的 system_fingerprint）。
+
+    ★ 2026-12-15：非流式响应直接读 JSON 顶层字段；流式每个 chunk 的
+      ``data: {...}`` 里可能带同值的 system_fingerprint（也可能为 null）。
+      在**已拼全**的 SSE 文本上取第一个非空字符串即可：
+        · null / 缺失 / 空串 → 返回 ""（上游不支持，前端优雅降级）；
+        · 内容字符串里转义出来的假字段（``\\"system_fingerprint\\"``）
+          其键名闭合引号前有反斜杠，正则要求键名后紧跟未转义引号与冒号，
+          因此不会误匹配到 delta 文本内部。
+    指纹只用于展示与历史对比，不参与任何拦截判定。
+    """
+    if not sse_text:
+        return ""
+    match = re.search(r'"system_fingerprint"\s*:\s*"([^"]+)"', sse_text)
+    return match.group(1).strip() if match else ""
+
+
 def _extract_sse_frames(sse_text: str) -> Tuple[str, List[Any], str]:
     """从 SSE 累积文本中提取内容、tool_calls 与 model。
 
@@ -5189,6 +5231,7 @@ def _record_log(
     findings, payload, session_id, redaction_records,
     text_preview: str = "",
     response_model: str = "",
+    response_fingerprint: str = "",
 ) -> None:
     """记录一条日志 + 脱敏记录 + 每日统计。
 
@@ -5213,6 +5256,7 @@ def _record_log(
             severity=severity,
             model=model,
             response_model=_make_preview(response_model, limit=120),
+            response_fingerprint=_make_preview(response_fingerprint, limit=120),
             finding_count=len(findings),
             summary=summary[:200],
             detail_json=json.dumps(

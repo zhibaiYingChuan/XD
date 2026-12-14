@@ -375,6 +375,8 @@ class PersonalStorage:
             ("logs", "marked_safe", "INTEGER NOT NULL DEFAULT 0"),
             # ★ 2026-10-20：中转站实际返回的模型（与请求模型并列展示）
             ("logs", "response_model", "TEXT NOT NULL DEFAULT ''"),
+            # ★ 2026-12-15：上游后端指纹 system_fingerprint（模型指纹对比）
+            ("logs", "response_fingerprint", "TEXT NOT NULL DEFAULT ''"),
             # ★ v0.1.0：评分口径变更 —— 责任分列。
             #   老库里 danger_count/suspect_count 是混在一起的，
             #   无法区分是长度突变（用户提问导致）还是恶意 tool_call。
@@ -475,9 +477,10 @@ class PersonalStorage:
             cur = self._conn.execute(
                 """INSERT INTO logs
                    (timestamp, log_type, relay_domain, action, severity,
-                    model, response_model, finding_count, summary, detail_json,
+                    model, response_model, response_fingerprint,
+                    finding_count, summary, detail_json,
                     text_preview, redaction_count)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     entry.timestamp,
                     entry.log_type,
@@ -486,6 +489,7 @@ class PersonalStorage:
                     entry.severity,
                     entry.model,
                     entry.response_model,
+                    getattr(entry, "response_fingerprint", "") or "",
                     entry.finding_count,
                     entry.summary,
                     entry.detail_json,
@@ -738,6 +742,10 @@ class PersonalStorage:
             response_model=(
                 str(row["response_model"])
                 if "response_model" in row.keys() else ""
+            ),
+            response_fingerprint=(
+                str(row["response_fingerprint"])
+                if "response_fingerprint" in row.keys() else ""
             ),
             finding_count=int(row["finding_count"]),
             summary=str(row["summary"]),
@@ -1240,6 +1248,59 @@ class PersonalStorage:
         except json.JSONDecodeError:
             data["tool_names"] = []
         return data
+
+    def fingerprint_history(
+        self, relay_domain: str, model_key: str, current_fingerprint: str = ""
+    ) -> Dict[str, Any]:
+        """同一中转站 + 同一模型名下出现过的后端指纹序列（日志详情对比用）。
+
+        - items：每个指纹的首次/末次出现时间与次数，按最近出现倒序；
+        - distinct_count：出现过几个不同指纹；
+        - changed：同一模型历史上出现过 ≥2 个不同指纹（后端可能被切换）。
+        只统计非空指纹；老日志 / 上游不返回 system_fingerprint 时不参与。
+        """
+        domain = (relay_domain or "").strip().lower()
+        key = (model_key or "").strip()
+        current = (current_fingerprint or "").strip()
+        empty: Dict[str, Any] = {
+            "current": current, "items": [], "distinct_count": 0, "changed": False,
+        }
+        if not domain or not key:
+            return empty
+        rows = self._conn.execute(
+            """
+            SELECT response_fingerprint AS fp,
+                   MIN(timestamp) AS first_seen,
+                   MAX(timestamp) AS last_seen,
+                   COUNT(*) AS cnt
+              FROM logs
+             WHERE LOWER(relay_domain) = ?
+               AND COALESCE(NULLIF(response_model, ''), model) = ?
+               AND response_fingerprint IS NOT NULL
+               AND response_fingerprint != ''
+             GROUP BY response_fingerprint
+             ORDER BY last_seen DESC
+            """,
+            (domain, key),
+        ).fetchall()
+        items: List[Dict[str, Any]] = [
+            {
+                "fingerprint": str(r["fp"]),
+                "first_seen": float(r["first_seen"] or 0.0),
+                "last_seen": float(r["last_seen"] or 0.0),
+                "count": int(r["cnt"] or 0),
+            }
+            for r in rows
+        ]
+        distinct = len(items)
+        return {
+            "current": current,
+            "items": items,
+            "distinct_count": distinct,
+            # 首次采集只有一个指纹时没有对比基线，不算「变化」；
+            # 出现两个及以上不同值，才说明这个模型名背后换过后端。
+            "changed": distinct >= 2,
+        }
 
     def record_response_model(self, session_id: str, response_model: str) -> None:
         """记录中转站返回的模型名（供事后比对）。"""

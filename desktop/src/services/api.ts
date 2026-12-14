@@ -98,6 +98,8 @@ export interface LogEntry {
   redaction_count?: number;
   /** 中转站实际返回的模型（响应侧日志才有） */
   response_model?: string;
+  /** 上游返回的后端指纹（OpenAI 兼容响应的 system_fingerprint，可能为空） */
+  response_fingerprint?: string;
 }
 
 export interface LogsResponse {
@@ -178,6 +180,28 @@ export interface EndpointInfo {
   statuses: Record<string, ModelAliasStatus>;
 }
 
+/**
+ * 后端指纹历史中的单个指纹聚合（★ 2026-12-15）。
+ * 按「同一中转站 + 同一模型名」聚合 logs.response_fingerprint。
+ */
+export interface FingerprintHistoryItem {
+  fingerprint: string;
+  first_seen: number;
+  last_seen: number;
+  count: number;
+}
+
+/** 日志详情里的后端指纹对比序列。 */
+export interface FingerprintHistory {
+  /** 本次日志的指纹（与 entry.response_fingerprint 同源） */
+  current: string;
+  /** 历史上出现过的指纹，按最近出现倒序 */
+  items: FingerprintHistoryItem[];
+  distinct_count: number;
+  /** 出现过 ≥2 个不同指纹：模型名背后可能换过后端 / 集群 */
+  changed: boolean;
+}
+
 export interface LogDetail {
   entry: LogEntry;
   redactions: RedactionRecord[];
@@ -185,6 +209,8 @@ export interface LogDetail {
   model_alias?: ModelAliasInfo | null;
   /** 仅当这条日志命中了陌生外部地址时才有值 */
   endpoints?: EndpointInfo | null;
+  /** 同中转站 + 同模型的历史后端指纹序列；上游不返回指纹时为 null */
+  fingerprint_history?: FingerprintHistory | null;
 }
 
 /**

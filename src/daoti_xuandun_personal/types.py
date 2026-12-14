@@ -260,6 +260,10 @@ class LogEntry:
     #   「模型降级」是核心检测项，而此前详情页只有请求模型 ——
     #   用户看到「发现模型不一致」却没有任何可核对的返回模型。
     response_model: str = ""
+    # ★ 2026-12-15：上游返回的后端指纹（OpenAI 兼容响应的 system_fingerprint）。
+    #   中转站即使原样返回 model 名，背后换了模型/集群时该值可能变化，
+    #   是比模型名更硬的「实际后端」证据。上游不返回时为空串。
+    response_fingerprint: str = ""
     finding_count: int = 0
     summary: str = ""                         # 人类可读摘要
     detail_json: str = ""                     # 详细发现（JSON 字符串）
