@@ -291,7 +291,7 @@ jobs:
       # ★ 各平台用该平台的 Rust 工具链。macOS runner 是 arm64，
       #   显式指定 aarch64-apple-darwin 而不用默认工具链，
       #   否则会按 x86_64 交叉编译，产物在 M 系列机器上跑不起来。
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1.0.6
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1.0.6
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
@@ -978,7 +978,7 @@ jobs:
           cache: 'npm'
           cache-dependency-path: desktop/package-lock.json
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1.0.6
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1.0.6
         with:
           toolchain: stable
           targets: x86_64-unknown-linux-gnu
@@ -1099,7 +1099,7 @@ jobs:
           cache: 'npm'
           cache-dependency-path: desktop/package-lock.json
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1.0.6
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1.0.6
         with:
           toolchain: stable
           targets: x86_64-unknown-linux-gnu
