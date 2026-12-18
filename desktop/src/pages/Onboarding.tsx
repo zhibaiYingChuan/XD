@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: DaoTi-Research-1.0
+/* SPDX-License-Identifier: Apache-2.0
    Copyright (c) 2026 独立研究者，知白
 
    首次启动向导（4 步引导）— 消费级文案，不含技术术语。

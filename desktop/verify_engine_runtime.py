@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: DaoTi-Research-1.0
+# SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 独立研究者，知白
 
 """启动物理产物，验证它**真的能跑**、且护栏在位。

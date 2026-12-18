@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: DaoTi-Research-1.0
+# SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 独立研究者，知白
 
 """签发日志传播检测（audit 子命令）测试。

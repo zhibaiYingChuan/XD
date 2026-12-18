@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: DaoTi-Research-1.0
+# SPDX-License-Identifier: Apache-2.0
 """按**内容特征**扫描被追踪的文件，找出私钥材料（P1-24）。
 
 为什么不能只看文件名

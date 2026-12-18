@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: DaoTi-Research-1.0
+/* SPDX-License-Identifier: Apache-2.0
    Copyright (c) 2026 独立研究者，知白
 
    日志页 — 设计原则：用户想知道"我的数据被谁看过、被改过没有"。

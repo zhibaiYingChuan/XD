@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: DaoTi-Research-1.0
+# SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 独立研究者，知白
 
 """v0.3.7 误报降噪回归（★ 2026-12-19）。

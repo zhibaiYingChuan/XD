@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: DaoTi-Research-1.0
+/* SPDX-License-Identifier: Apache-2.0
    Copyright (c) 2026 独立研究者，知白
 
    「始终允许」的高危判据列表（设置页）。

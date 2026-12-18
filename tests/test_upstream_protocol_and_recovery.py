@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: DaoTi-Research-1.0
+# SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 独立研究者，知白
 
 """上游协议适配 + 损坏自愈 —— 契约测试（H1–H5 / M1–M4）。

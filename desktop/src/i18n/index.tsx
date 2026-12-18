@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: DaoTi-Research-1.0
+/* SPDX-License-Identifier: Apache-2.0
    Copyright (c) 2026 独立研究者，知白
 
    轻量 i18n —— 中文为源语言，英文为译文。

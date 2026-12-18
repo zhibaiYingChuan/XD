@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: DaoTi-Research-1.0
+/* SPDX-License-Identifier: Apache-2.0
    Copyright (c) 2026 独立研究者，知白
 
    设置页 — 设计原则：普通用户不需要理解技术细节。

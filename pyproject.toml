@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: DaoTi-Research-1.0
+# SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 独立研究者，知白
 
 [build-system]
@@ -11,11 +11,10 @@ version = "0.3.7"
 description = "道体·勘合 个人版 — 保护个人用户在使用 AI 中转站时的数据与执行安全"
 readme = "README.md"
 requires-python = ">=3.11"
-# ★ 保留自定义许可证标识：道体研究许可证 v1.0 不是 OSI 认可的 SPDX ID，
-#   写成 license = { file = ... } 会丢失标识（源文件头部均声明
-#   SPDX-License-Identifier: DaoTi-Research-1.0），且 PyPI 分类器不接受
-#   非 SPDX 的自定义 license text。两者并存，以 text 为准。
-license = { text = "DaoTi-Research-1.0" }
+# 许可证：Apache License 2.0（OSI 认可的标准 SPDX ID）。
+#   写成 license = { text = "Apache-2.0" } 让 PyPI 等工具能直接识别；
+#   仓库根目录 LICENSE 为全文，源文件头部均声明 SPDX-License-Identifier: Apache-2.0。
+license = { text = "Apache-2.0" }
 authors = [{ name = "独立研究者，知白" }]
 keywords = [
     "llm-security", "prompt-injection", "ai-gateway", "proxy",
@@ -24,6 +23,7 @@ keywords = [
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: Apache Software License",
     "Natural Language :: Chinese (Simplified)",
     "Operating System :: Microsoft :: Windows",
     "Operating System :: MacOS",

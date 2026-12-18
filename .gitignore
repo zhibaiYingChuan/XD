@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: DaoTi-Research-1.0
+# SPDX-License-Identifier: Apache-2.0
 # 个人版仓库忽略规则
 #
 # 原则：**只提交源码与可复现的构建配置**，

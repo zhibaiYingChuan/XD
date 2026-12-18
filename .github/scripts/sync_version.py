@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: DaoTi-Research-1.0
+# SPDX-License-Identifier: Apache-2.0
 """版本号同步 / 校验。
 
 ★ 为什么必须有这个脚本（2026-10-20）

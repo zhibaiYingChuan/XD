@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: DaoTi-Research-1.0
+# SPDX-License-Identifier: Apache-2.0
 """校验 CI 里的更新签名私钥与 tauri.conf.json 的公钥是同一对。
 
 ★ 为什么必须有（2026-10-20）

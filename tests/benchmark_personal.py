@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: DaoTi-Research-1.0
+# SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 独立研究者，知白
 
 """个人版中位数样本基准测试。
@@ -728,7 +728,7 @@ def render_report(results: dict, sizes: dict) -> str:
         "",
         "- 请求侧「已处置」= `block` 或 `redact`，两者都保证原文不外发。",
         "- 请求侧误报 = 正常内容被 `block` 或 `redact`。",
-        "- 响应侧「已拦截」= 产生任意 findings；误报 = 正常回答产生 findings。",
+        "- 响应侧「检出」= 产生任意 findings，不等于已拦截；低危 / 观察类判据只记录、不阻断。误报 = 正常回答产生 findings。",
         "- 银行卡默认未勾选，本测试显式开启以测规则本身。",
         "- balanced 与 strict 的检测率相同：两档差别在处置动作（手机号/邮箱在 balanced 打码、strict 拦截），两者都算「已处置」。",
         "- 语料为模板生成，覆盖的是已知手法；对未知攻击不代表同等能力。",
@@ -780,7 +780,7 @@ def main() -> int:
             f"误报 {rq['benign_fp']}/{rq['benign_total']} = {pct(rq['benign_fp_rate'])}"
         )
         print(
-            f"  响应侧：拦截 {rs['attack_detected']}/{rs['attack_total']} = {pct(rs['attack_rate'])}，"
+            f"  响应侧：检出 {rs['attack_detected']}/{rs['attack_total']} = {pct(rs['attack_rate'])}，"
             f"误报 {rs['benign_fp']}/{rs['benign_total']} = {pct(rs['benign_fp_rate'])}"
         )
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: DaoTi-Research-1.0
+# SPDX-License-Identifier: Apache-2.0
 """生成 Tauri 自动更新清单 latest.json。
 
 输入：release 工作流里下载下来的 `artifacts/` 目录。

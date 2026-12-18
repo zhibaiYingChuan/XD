@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: DaoTi-Research-1.0
+# SPDX-License-Identifier: Apache-2.0
 """发布前校验**必备资产清单**，缺件必须显式豁免才允许发布（P0-9）。
 
 为什么需要

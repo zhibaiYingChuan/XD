@@ -1,6 +1,6 @@
-// SPDX-License-Identifier: DaoTi-Research-1.0
+// SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 独立研究者，知白
-// 本文件受道体研究许可证 v1.0 约束，禁止逆向工程和再分发
+// 本文件以 Apache License 2.0 授权
 //
 // 个人版 Tauri 后端 — 命令实现 + 引擎 Sidecar 生命周期管理
 //

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: DaoTi-Research-1.0
+# SPDX-License-Identifier: Apache-2.0
 # 个人版 CI — 公开版（脱敏）
 #
 # 为什么不直接放行原 ci.yml
