@@ -2411,13 +2411,15 @@ async fn add_relay(
     base_url: String,
     api_key: String,
     port: u16,
+    session_id_header: String,
 ) -> Result<serde_json::Value, String> {
     ensure_engine_running(&app).await?;
     proxy_call(
         reqwest::Method::POST,
         "/api/relays/configured",
         Some(serde_json::json!({
-            "name": name, "base_url": base_url, "api_key": api_key, "port": port
+            "name": name, "base_url": base_url, "api_key": api_key, "port": port,
+            "session_id_header": session_id_header
         })),
         REQ_NORMAL,
     )
@@ -2440,6 +2442,28 @@ async fn set_relay_port(
         reqwest::Method::POST,
         "/api/relays/configured/port",
         Some(serde_json::json!({ "id": id, "port": port })),
+        REQ_NORMAL,
+    )
+    .await
+}
+
+/// 设置某一家中转站的会话 ID 请求头（空串 = 自动，由后端按域名预设解析）。
+///
+/// ★ 与 set_relay_port 同样只改单个字段：配置接口里 others 的 Key 是掩码
+///   副本，整体回传会把别家的真实 Key 覆盖掉。
+#[tauri::command]
+async fn set_relay_session_header(
+    app: tauri::AppHandle,
+    id: String,
+    session_id_header: String,
+) -> Result<serde_json::Value, String> {
+    ensure_engine_running(&app).await?;
+    proxy_call(
+        reqwest::Method::POST,
+        "/api/relays/configured/session-header",
+        Some(serde_json::json!({
+            "id": id, "session_id_header": session_id_header
+        })),
         REQ_NORMAL,
     )
     .await
@@ -2881,6 +2905,7 @@ pub fn run() {
             switch_relay,
             add_relay,
             set_relay_port,
+            set_relay_session_header,
             remove_relay,
             precheck_relay,
             test_relay,

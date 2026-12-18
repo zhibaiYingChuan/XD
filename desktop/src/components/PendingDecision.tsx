@@ -8,7 +8,7 @@
    在此之前，高危拦截只有「直接拦下」一条路：用户正干到一半的任务
    被硬生生打断，明知是误报也只能事后去日志里标记。
    引擎现在会在阻断前把请求挂起最多 45 秒，这里把这个「选择」
-   真正交给用户：拦截 / 仅本次允许 / 始终允许。
+   真正交给用户：拦截 / 仅本次允许 / 始终允许此类。
 
    ★ 轮询就是心跳
    引擎按 /api/pending 的轮询时间判断桌面端是否在场：超过 10 秒
@@ -130,6 +130,8 @@ export default function PendingDecision() {
   const remain = Math.max(0, Math.ceil(item.expires_at - Date.now() / 1000));
   const extra = items.length - 1;
   const details = (item.findings || []).filter((f) => f.detail).slice(0, 3);
+  const alwaysRules = item.allow_always_rules || [];
+  const alwaysLabel = alwaysRules.length > 1 ? t('始终允许这些规则') : t('始终允许此类');
 
   return (
     <div className="modal-overlay" data-xd-pending="1">
@@ -168,8 +170,14 @@ export default function PendingDecision() {
           {extra > 0 ? ` · ${t('还有')} ${extra} ${t('项等待处理')}` : ''}
         </div>
         <div className="field-hint" style={{ marginTop: 4 }}>
-          {t('「始终允许」会记住这组判据，之后不再询问；可在设置页撤销。')}
+          {t('「始终允许此类」会按规则记住，以后同一类高危不再询问（不限具体内容片段）；可在设置页撤销。')}
         </div>
+        {alwaysRules.length > 0 && (
+          <div className="field-hint" style={{ marginTop: 4 }}>
+            {t('将永久允许以下规则：')}
+            {alwaysRules.join('、')}
+          </div>
+        )}
         {error && (
           <div className="field-hint" style={{ color: 'var(--xd-danger)' }}>
             {error}
@@ -190,7 +198,7 @@ export default function PendingDecision() {
             onClick={() => void decide('allow_always')}
             data-xd-pending-always="1"
           >
-            {t('始终允许')}
+            {alwaysLabel}
           </button>
           <button
             className="btn primary"

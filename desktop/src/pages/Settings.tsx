@@ -170,13 +170,16 @@ export default function Settings() {
   const [adding, setAdding] = useState(false);
   const [addingBusy, setAddingBusy] = useState(false);
   const [newRelay, setNewRelay] = useState({
-    name: '', base_url: '', api_key: '', port: '',
+    name: '', base_url: '', api_key: '', port: '', session_id_header: '',
   });
   // ★ 2026-10-22：每家中转站的专属入口端口。
   //   portEditing 只允许同时编辑一行 —— 同时开多个输入框，
   //   用户会分不清自己改的是哪家、点保存时也容易按错行。
   const [portEditing, setPortEditing] = useState<{ id: string; value: string } | null>(null);
   const [portBusy, setPortBusy] = useState(false);
+  // ★ 2026-12-19：会话 ID 请求头（逐家可选；空 = 自动/按域名预设）。
+  const [sessionHeaderEditing, setSessionHeaderEditing] = useState<{ id: string; value: string } | null>(null);
+  const [sessionHeaderBusy, setSessionHeaderBusy] = useState(false);
 
   // ★ 引擎运行状态 + 版本 + 重启中标志。
   //   engine 为 null 表示这一刻拿不到（浏览器预览模式没有本地引擎，
@@ -452,11 +455,12 @@ export default function Settings() {
     try {
       const r = await api.addRelay({
         name: name || t('未命名'), base_url: baseUrl, api_key: key, port,
+        session_id_header: newRelay.session_id_header.trim(),
       });
       // ★ 刻意**不**调 load()：新增不改变当前启用项，
       //   顶部那堆输入框不该被清掉 —— 用户填到一半的地址还在。
       await loadConfigured();
-      setNewRelay({ name: '', base_url: '', api_key: '', port: '' });
+      setNewRelay({ name: '', base_url: '', api_key: '', port: '', session_id_header: '' });
       setAdding(false);
       if (mountedRef.current) {
         toast.success(
@@ -512,6 +516,46 @@ export default function Settings() {
       if (mountedRef.current) setPortBusy(false);
     }
   }, [portBusy, portEditing, toast, loadConfigured, t]);
+
+  /** 保存某一家中转站的会话 ID 请求头（空 = 自动/按域名预设）。 */
+  const saveRelaySessionHeader = useCallback(async (id: string, name: string) => {
+    if (sessionHeaderBusy || !sessionHeaderEditing || sessionHeaderEditing.id !== id) return;
+    const header = sessionHeaderEditing.value.trim();
+    setSessionHeaderBusy(true);
+    try {
+      const r = await api.setRelaySessionHeader(id, header);
+      setSessionHeaderEditing(null);
+      // ★ 若改的是当前启用项，顶部表单与「测试连接」用的是 config 状态，
+      //   只刷 configured 会让它们仍拿着旧值 —— 下次保存会把新值覆盖回去。
+      const isActive = configured.some((x) => x.id === id && x.active);
+      if (isActive) {
+        setConfig((prev) => (
+          prev
+            ? {
+              ...prev,
+              relay: { ...prev.relay, session_id_header: r.session_id_header },
+            }
+            : prev
+        ));
+      }
+      await loadConfigured();
+      if (mountedRef.current) {
+        toast.success(
+          r.session_id_header_effective
+            ? `${t('「')}${name}${t('」的会话请求头已设为')} ${r.session_id_header_effective}`
+            : `${t('已清除「')}${name}${t('」的会话请求头设置')}`,
+        );
+      }
+    } catch (e) {
+      if (mountedRef.current) {
+        toast.error(
+          `${t('会话请求头没设上：')}${e instanceof Error ? e.message : String(e)}`,
+        );
+      }
+    } finally {
+      if (mountedRef.current) setSessionHeaderBusy(false);
+    }
+  }, [sessionHeaderBusy, sessionHeaderEditing, configured, toast, loadConfigured, t]);
 
   const copyRelayUrl = useCallback(async (url: string) => {
     const ok = await copyToClipboard(url);
@@ -746,6 +790,7 @@ export default function Settings() {
       api_key: keyDraft,
       enabled: config.relay.enabled,
       port: config.relay.port ?? 0,
+      session_id_header: config.relay.session_id_header ?? '',
     };
   };
 
@@ -858,7 +903,9 @@ export default function Settings() {
     try {
       // 传 keyDraft 而非 config 里的掩码：用户没重填时是空串，
       // 引擎会回退到已保存的真实 Key。
-      const r = await api.testRelay(baseUrl, keyDraft);
+      const r = await api.testRelay(
+        baseUrl, keyDraft, config.relay.session_id_header ?? '',
+      );
       // 序号不匹配说明用户已经改过输入或又点了一次：丢弃这次结论。
       if (!mountedRef.current || seq !== testSeqRef.current) return;
       setRelayTest(r);
@@ -1232,6 +1279,29 @@ export default function Settings() {
           </div>
         </div>
 
+        {/* ★ 2026-12-19：会话 ID 请求头（可选）。
+            有的中转站（如 Command Code）要求每次请求带会话 ID 头，
+            普通客户端（Trae 等）没法自己加，由勘合在转发时自动注入。 */}
+        <div className="field">
+          <label className="field-label" htmlFor="relay-session-header">
+            {t('会话 ID 请求头（可选）')}
+          </label>
+          <input
+            id="relay-session-header"
+            className="input mono"
+            placeholder="CommandCode-Session-Id"
+            value={config.relay.session_id_header ?? ''}
+            disabled={saving}
+            onChange={(e) => setConfig({
+              ...config,
+              relay: { ...config.relay, session_id_header: e.target.value },
+            })}
+          />
+          <div className="field-hint">
+            {t('用于要求请求头携带会话 ID 的中转站。留空时：commandcode.ai 自动发送 CommandCode-Session-Id；其他中转站请按它的文档填写请求头名称（如 x-session-id）。')}
+          </div>
+        </div>
+
         {/* ★ 真实连通性测试。
             地址填错的症状是 404，用户在真正发对话之前无从发现自己
             填的是完整端点、少了一层或路径不对。这里把「勘合实际会请求的
@@ -1514,6 +1584,86 @@ export default function Settings() {
                           </>
                         )}
                       </div>
+
+                      {/* ★ 2026-12-19：会话 ID 请求头（逐家可配；空 = 按域名自动）。 */}
+                      <div className="relay-port-row">
+                        {sessionHeaderEditing?.id === r.id ? (
+                          <>
+                            <input
+                              className="input mono"
+                              style={{ maxWidth: 220 }}
+                              placeholder="CommandCode-Session-Id"
+                              aria-label={`${r.name} ${t('的会话请求头')}`}
+                              value={sessionHeaderEditing.value}
+                              disabled={sessionHeaderBusy}
+                              onChange={(e) => setSessionHeaderEditing({
+                                id: r.id,
+                                value: e.target.value,
+                              })}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') void saveRelaySessionHeader(r.id, r.name);
+                                if (e.key === 'Escape') setSessionHeaderEditing(null);
+                              }}
+                            />
+                            <button
+                              className="btn primary sm"
+                              disabled={sessionHeaderBusy}
+                              onClick={() => void saveRelaySessionHeader(r.id, r.name)}
+                            >
+                              {sessionHeaderBusy ? t('保存中…') : t('保存')}
+                            </button>
+                            <button
+                              className="btn ghost sm"
+                              disabled={sessionHeaderBusy}
+                              onClick={() => setSessionHeaderEditing(null)}
+                            >
+                              {t('取消')}
+                            </button>
+                            <span className="relay-port-hint">{t('留空 = 自动/不设置')}</span>
+                          </>
+                        ) : (
+                          <>
+                            {r.session_id_header ? (
+                              <>
+                                <span className="relay-port-label">{t('会话请求头')}</span>
+                                {r.session_id_header_effective ? (
+                                  <span className="relay-port-url mono">
+                                    {r.session_id_header_effective}
+                                  </span>
+                                ) : (
+                                  <>
+                                    <span className="relay-port-url mono">
+                                      {r.session_id_header}
+                                    </span>
+                                    <span className="relay-port-warn">
+                                      {t('请求头名无效，未发送')}
+                                    </span>
+                                  </>
+                                )}
+                              </>
+                            ) : r.session_id_header_effective ? (
+                              <>
+                                <span className="relay-port-label">{t('会话请求头')}</span>
+                                <span className="relay-port-url mono">{r.session_id_header_effective}</span>
+                                <span className="relay-port-hint">{t('自动（按域名）')}</span>
+                              </>
+                            ) : (
+                              <span className="relay-port-hint">
+                                {t('未设置会话请求头（要求会话 ID 的中转站请设置）')}
+                              </span>
+                            )}
+                            <button
+                              className="btn ghost sm"
+                              onClick={() => setSessionHeaderEditing({
+                                id: r.id,
+                                value: r.session_id_header || '',
+                              })}
+                            >
+                              {r.session_id_header ? t('改会话头') : t('设置会话头')}
+                            </button>
+                          </>
+                        )}
+                      </div>
                     </div>
 
                     {!r.active && (
@@ -1587,6 +1737,14 @@ export default function Settings() {
                 />
                 <input
                   className="input mb-8 mono"
+                  placeholder={t('会话 ID 请求头（可选，如 CommandCode-Session-Id）')}
+                  aria-label={t('新增中转站的会话 ID 请求头')}
+                  value={newRelay.session_id_header}
+                  onChange={(e) => setNewRelay(
+                    { ...newRelay, session_id_header: e.target.value })}
+                />
+                <input
+                  className="input mb-8 mono"
                   style={{ maxWidth: 180 }}
                   inputMode="numeric"
                   placeholder={t('专属端口（可留空，如 18801）')}
@@ -1607,7 +1765,7 @@ export default function Settings() {
                     className="btn ghost sm"
                     onClick={() => {
                       setAdding(false);
-                      setNewRelay({ name: '', base_url: '', api_key: '', port: '' });
+                      setNewRelay({ name: '', base_url: '', api_key: '', port: '', session_id_header: '' });
                     }}
                   >
                     {t('取消')}

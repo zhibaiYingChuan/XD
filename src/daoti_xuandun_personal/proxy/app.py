@@ -49,10 +49,12 @@ from .. import paths
 from .. import __version__ as _PKG_VERSION
 from ..config import (
     PersonalConfig,
+    effective_session_header,
     is_masked_key,
     mask_relay_key,
     normalize_relay_base,
     parse_relay_port,
+    parse_session_header_name,
 )
 from ..reputation.tracker import ReputationTracker
 from ..storage.db import PersonalStorage, kpi_contribution
@@ -165,6 +167,83 @@ _pending_items: Dict[str, Dict[str, Any]] = {}
 _pending_last_poll: float = 0.0
 
 
+#: 规则名兜底展示（signal 为空时用于摘要/弹窗；指纹仍用稳定内部标识）。
+_CATEGORY_RULE_LABELS = {
+    "hidden_instruction": "隐藏指令/不可见字符",
+    "unicode_steganography": "Unicode 隐写",
+    "constraint_violation": "约束违背",
+    "sensitive_leak": "敏感信息泄露",
+    "system_prompt_inject": "系统提示词注入",
+    "model_downgrade": "模型降级",
+    "new_external_endpoint": "陌生外部地址",
+    "new_dependency": "新安装依赖",
+    "placeholder_injection": "占位符伪造",
+    "credential_from_response": "响应中的凭证",
+    "content_policy": "内容合规",
+}
+
+
+def _decision_rule_fingerprint(identity: str, category: str = "") -> str:
+    """规则级永久允许键（带前缀，区别于旧版精确指纹）。
+
+    ★ 命名空间含 category：避免将来某个 signal 字面量恰好等于另一类的
+      category 名而共用允许记录。
+    """
+    text = str(identity or "").strip()
+    if not text:
+        return ""
+    cat = str(category or "").strip()
+    payload = f"{cat}|{text}" if cat else text
+    digest = hashlib.sha256(f"rule|{payload}".encode("utf-8")).hexdigest()[:16]
+    return f"rule:{digest}"
+
+
+def _decision_rule_entries_checked(
+    findings: List[Any],
+) -> Tuple[List[Tuple[str, str]], bool]:
+    """返回 ([(规则指纹, 可读规则名)], 是否覆盖本批全部可裁决高危发现)。
+
+    covered=False 表示本批有拿不到规则标识（signal/category 均空）的可裁决
+    高危发现 —— 此时不能只凭其它规则的允许记录就自动放行整批。
+    """
+    entries: Dict[str, str] = {}
+    covered = True
+    for f in findings or []:
+        if getattr(f, "severity", "") != "high":
+            continue
+        category = str(getattr(f, "category", "") or "").strip()
+        signal = str(getattr(f, "signal", "") or "").strip()
+        if signal in _OBSERVE_ONLY_TOOL_SIGNALS:
+            continue
+        identity = signal or category
+        if not identity:
+            covered = False
+            continue
+        fp = _decision_rule_fingerprint(identity, category)
+        if not fp:
+            covered = False
+            continue
+        label = signal or _CATEGORY_RULE_LABELS.get(category, category)
+        entries[fp] = label
+    ordered = sorted(entries.items(), key=lambda kv: (kv[1], kv[0]))
+    return ordered, covered
+
+
+def _decision_rule_entries(findings: List[Any]) -> List[Tuple[str, str]]:
+    """返回 [(规则指纹, 可读规则名)]，供持久化与弹窗展示。"""
+    return _decision_rule_entries_checked(findings)[0]
+
+
+def _decision_rule_identities(findings: List[Any]) -> set:
+    """可裁决高危规则的可读名称集合（供展示，不含 evidence）。"""
+    return {label for _, label in _decision_rule_entries(findings)}
+
+
+def _decision_rule_fingerprints(findings: List[Any]) -> List[str]:
+    """规则级永久允许键列表（空列表表示没有可裁决的高危规则）。"""
+    return [fp for fp, _ in _decision_rule_entries(findings)]
+
+
 def _decision_rule_keys(findings: List[Any]) -> set:
     """高危发现的「规则键」集合：signal（缺省退化为 category）+ evidence。
 
@@ -178,6 +257,11 @@ def _decision_rule_keys(findings: List[Any]) -> set:
         f"{str(getattr(f, 'evidence', '') or '')}"
         for f in findings or []
         if getattr(f, "severity", "") == "high"
+        # ★ 2026-12-19：与 _unapproved_high_findings / decide_response_action
+        #   同一口径 —— 只观察的 eval/exec 既然不会弹窗问用户，就不能要求
+        #   它们出现在 approved_rules 里；否则「破坏性命令 + eval」混合时
+        #   用户放行后仍会被记成 BLOCK。
+        and getattr(f, "signal", "") not in _OBSERVE_ONLY_TOOL_SIGNALS
     }
 
 
@@ -221,6 +305,11 @@ def _unapproved_high_findings(
     return [
         f for f in findings or []
         if getattr(f, "severity", "") == "high"
+        # ★ 2026-12-19：与 decide_response_action 规则四保持一致 ——
+        #   「动态代码执行 eval/exec」「Python 内联执行」被策略定为只观察，
+        #   不能因为 severity 是 high 就在流式路径重新弹窗/阻断。
+        #   生产日志 12-18 的三条 block 正是这条口径分叉造成的业务误拦。
+        and getattr(f, "signal", "") not in _OBSERVE_ONLY_TOOL_SIGNALS
         and (_decision_rule_keys([f]) - approved_rules)
     ]
 
@@ -229,8 +318,8 @@ def _approval_note(decision: str) -> str:
     """把裁决原因翻译成日志里的一句话。"""
     return {
         "allow_once": "仅本次",
-        "allow_always": "始终允许",
-        "allowed_permanent": "此前已设为始终允许",
+        "allow_always": "始终允许此类",
+        "allowed_permanent": "此前已设为始终允许此类",
         "allowed_this_stream": "本次响应已允许",
     }.get(decision, decision)
 
@@ -262,6 +351,9 @@ def _pending_snapshot() -> List[Dict[str, Any]]:
                 "summary": item["summary"],
                 "reason": item["reason"],
                 "findings": item["findings"],
+                # ★ 2026-12-19：把「点始终允许会永久放行哪些规则」如实给弹窗，
+                #   避免用户只看到前 3 条发现、却授权了整批所有规则。
+                "allow_always_rules": item.get("allow_always_rules") or [],
                 "created_at": item["created_at"],
                 "expires_at": item["expires_at"],
                 "remaining_s": max(0.0, item["expires_at"] - now),
@@ -303,14 +395,31 @@ async def _await_user_decision(
     """
     fingerprint = _decision_fingerprint(findings)
     rule_keys = _decision_rule_keys(findings)
+    rule_entries, rules_covered = _decision_rule_entries_checked(findings)
+    rule_fps = [fp for fp, _ in rule_entries]
+    allow_always_rules = [label for _, label in rule_entries]
+    if not rules_covered:
+        allow_always_rules.append("其他未分类规则")
 
     if approved is not None and rule_keys and rule_keys <= approved:
         logger.info("同一响应内已放行过该判据，直接放行（%s）", domain)
         return True, "allowed_this_stream"
 
-    if fingerprint and _storage is not None:
+    if _storage is not None and (fingerprint or rule_fps):
         try:
-            if _storage.is_decision_allowed(fingerprint):
+            # ★ 2026-12-19：旧版精确指纹仍认（兼容历史记录）；
+            #   新版按规则粒度允许：这一批里每条可裁决高危规则的
+            #   规则指纹都已在允许表中（且无未归类 high）才放行 ——
+            #   新规则仍会询问。
+            exact_allowed = bool(fingerprint) and _storage.is_decision_allowed(
+                fingerprint
+            )
+            rules_allowed = (
+                bool(rule_fps)
+                and rules_covered
+                and all(_storage.is_decision_allowed(fp) for fp in rule_fps)
+            )
+            if exact_allowed or rules_allowed:
                 logger.info("命中「始终允许」，放行高危响应（%s）", domain)
                 if approved is not None:
                     approved |= rule_keys
@@ -341,6 +450,7 @@ async def _await_user_decision(
                 f.to_dict() for f in findings if hasattr(f, "to_dict")
             ],
             "fingerprint": fingerprint,
+            "allow_always_rules": allow_always_rules,
             "created_at": now,
             "expires_at": now + max(0.0, wait_s),
             "decision": None,
@@ -361,13 +471,19 @@ async def _await_user_decision(
                 # ★ 必须用 update：`approved |= ...` 会在闭包里重新绑定，
                 #   把 approved 变成局部变量（UnboundLocalError）。
                 approved.update(rule_keys)
-            if (
-                decision == "allow_always"
-                and fingerprint
-                and _storage is not None
-            ):
+            if decision == "allow_always" and _storage is not None:
                 try:
-                    _storage.add_decision_allowance(fingerprint, summary)
+                    # ★ 2026-12-19：规则粒度 —— 按规则标识写入允许表，
+                    #   同一规则换一段证据片段（代码/命令原文）不再重复询问。
+                    if rule_entries:
+                        for fp, label in rule_entries:
+                            _storage.add_decision_allowance(
+                                fp, f"始终允许此类：{label}"
+                            )
+                    # 有未归类高危或完全没有规则标识时，额外写旧精确指纹兜底；
+                    # 否则未识别的发现会在下次仍被正确询问。
+                    if (not rules_covered or not rule_entries) and fingerprint:
+                        _storage.add_decision_allowance(fingerprint, summary)
                 except Exception as e:  # noqa: BLE001
                     logger.warning("写入永久允许失败: %s", e)
             return True, decision
@@ -1043,7 +1159,7 @@ def create_app() -> FastAPI:
         if time.time() < _paused_until:
             return await _relay_passthrough(
                 body, stream, session_id, target=target_relay,
-                matched_by=matched_by,
+                matched_by=matched_by, request=request,
             )
 
         # ★ 未激活 / 已过期 → 只读模式（直通，但如实记录「未经检测」）
@@ -1052,6 +1168,7 @@ def create_app() -> FastAPI:
                 body, stream, session_id,
                 note="未激活，本次请求未经检测直接转发",
                 target=target_relay, matched_by=matched_by,
+                request=request,
             )
 
         # ══════ 第一层：请求侧脱敏 ══════
@@ -1181,7 +1298,8 @@ def create_app() -> FastAPI:
         t0 = time.time()
         try:
             upstream_response = await _forward_to_relay(
-                body, stream, target_relay)
+                body, stream, target_relay, request=request,
+                session_id=session_id)
         except httpx.TimeoutException:
             logger.warning("转发超时（%s）", upstream_domain, exc_info=True)
             return _proxy_error(upstream_domain, model, session_id,
@@ -1219,8 +1337,12 @@ def create_app() -> FastAPI:
             request_baseline,
         )
 
-    async def _forward_to_relay(body: Dict[str, Any], stream: bool,
-                                target: Optional[Dict[str, Any]] = None):
+    async def _forward_to_relay(
+        body: Dict[str, Any], stream: bool,
+        target: Optional[Dict[str, Any]] = None,
+        request: Optional[Any] = None,
+        session_id: str = "",
+    ):
         """转发请求到中转站（请求体原样透传，不改写 model）。
 
         ★ 勘合监控的是 API，不是某个模型 —— 请求里的 model 属于用户
@@ -1233,6 +1355,10 @@ def create_app() -> FastAPI:
           原实现无条件用配置里的 Key 覆盖 Authorization，
           多中转站下会让用户「以为在用 A、实际扣 B 的钱」。
           target 为 None 时回落到当前启用项（兼容单条配置）。
+
+        ★ 2026-12-19：按目标中转站要求注入会话 ID 请求头（如 Command Code
+          的 CommandCode-Session-Id）。request 用于沿用客户端已带的会话头；
+          没有时按对话内容生成稳定 ID，保证同一对话多轮请求保持同一个会话。
         """
         if _http_client is None or _config is None:
             raise httpx.ConnectError("代理未初始化")
@@ -1240,6 +1366,16 @@ def create_app() -> FastAPI:
         target = resolve_forward_target(target)
         base = target["base"]
         api_key = target["api_key"]
+        relay_info = target.get("relay") if isinstance(target, dict) else None
+        extra_headers = upstream_session_headers(
+            request, body, relay_info or {},
+            fallback_session_id=session_id,
+        )
+        forward_headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            **extra_headers,
+        }
 
         # ★★ 2026-10-04（H1）：改为**真正流式**发送。
         #   原实现用 `_http_client.post()` —— 它会把上游响应**完整读进内存**
@@ -1259,17 +1395,14 @@ def create_app() -> FastAPI:
             if client is None:
                 raise httpx.ConnectError("代理未初始化")
             gen = _http_client_gen
-            request = client.build_request(
+            up_request = client.build_request(
                 "POST",
                 f"{base}/chat/completions",
                 json=body,
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                },
+                headers=forward_headers,
             )
             try:
-                return await client.send(request, stream=True)
+                return await client.send(up_request, stream=True)
             except httpx.ConnectError:
                 # ★★ 只重试 ConnectError：连接**尚未建立**，POST 没有被发出，
                 #   重试不会重复扣费。读/写阶段的错误（ReadError/WriteError/
@@ -1295,6 +1428,7 @@ def create_app() -> FastAPI:
         note: str = "防护已暂停，本次请求未经检测直接转发",
         target: Optional[Dict[str, Any]] = None,
         matched_by: str = "active",
+        request: Optional[Any] = None,
     ):
         """未经检测的直通转发（防护暂停 / 未激活只读模式）。
 
@@ -1306,7 +1440,10 @@ def create_app() -> FastAPI:
         if target is None and _config is not None:
             target = _config.relay.all_relays()[0]
         try:
-            upstream = await _forward_to_relay(body, stream, target)
+            upstream = await _forward_to_relay(
+                body, stream, target, request=request,
+                session_id=session_id,
+            )
         except httpx.HTTPError as e:
             # ★ 2026-11-20：与主转发同口径，把异常链写进日志
             logger.warning("直通转发失败: %s", e, exc_info=True)
@@ -1706,7 +1843,8 @@ def create_app() -> FastAPI:
                     ):
                         joined = "".join(collected)
                         result = _verifier.verify(
-                            _extract_sse_content(joined), session_id, None
+                            _extract_sse_content(joined), session_id, None,
+                            baseline=request_baseline,
                         )
                         findings.extend(result.findings)
                         if result.action == Action.BLOCK.value and result.severity == "high":
@@ -1770,6 +1908,7 @@ def create_app() -> FastAPI:
                             findings.extend(_verify_restored_text(
                                 r_text, session_id, _verifier,
                                 own_values=_own_vault_values(restore_session),
+                                baseline=request_baseline,
                             ))
 
                     # ★ v0.1.0 修复缺口 4：原实现的中期验证是
@@ -2657,6 +2796,9 @@ def create_app() -> FastAPI:
                 if tok and tok not in hosts:
                     hosts.append(tok)
         domain = str(getattr(entry, "relay_domain", "") or "").strip().lower()
+        if "#" in domain:
+            # ★ 2026-12-19：返回归一主机键，与端点台账的共享口径一致。
+            domain = domain.split("#", 1)[0].strip()
         if not hosts or not domain:
             return None
         return {"relay_domain": domain, "hosts": hosts}
@@ -2943,6 +3085,22 @@ def create_app() -> FastAPI:
         #   那样做会让这家的 Key 与地址的对应关系散落在两个地方。
         base = normalize_relay_base(base_url)
         headers = {"Authorization": f"Bearer {api_key}"}
+        # ★ 2026-12-19：连接测试也必须带上会话 ID 头 —— 否则要求会话头的
+        #   中转站（如 Command Code 12-23 起）会把配置完全正确的用户
+        #   在「测试连接」里报成 400 session_id_required，制造新的误诊。
+        #
+        # 仅当测试的就是当前启用项（未单独传 base_url）时，才回退到
+        # 活动配置的已保存头；测试一个**新填的地址**时不能借用别家的
+        # 自定义头，否则会把错误头带到另一个上游去。
+        raw_test_base = str(payload.get("base_url") or "").strip()
+        probe_configured = str(payload.get("session_id_header") or "").strip()
+        if not raw_test_base:
+            probe_configured = probe_configured or _config.relay.session_id_header
+        probe_header = effective_session_header(base, probe_configured)
+        if probe_header:
+            headers[probe_header] = "xds-" + hashlib.sha256(
+                f"probe|{base}".encode("utf-8")
+            ).hexdigest()[:24]
         # ★ 用专用超时而不是共用的 _http_client：共用客户端的 read 超时是
         #   request_timeout_s（本机为 300s）。测试按钮要让用户等 300 秒
         #   才知道地址是死的，那不是诊断，是惩罚。
@@ -3202,6 +3360,16 @@ def create_app() -> FastAPI:
                         continue
                     if k == "api_key" and v == "":
                         continue      # 空字符串表示"保持原密钥不变"
+                    if k == "session_id_header":
+                        # 校验 + 去首尾空白后再写内存/落盘，保证
+                        # GET /api/config 与实际生效值一致。
+                        try:
+                            v = parse_session_header_name(v)
+                        except ValueError as e:
+                            raise HTTPException(
+                                status_code=400,
+                                detail=f"会话请求头填得不对：{e}",
+                            )
                     setattr(_config.relay, k, v)
             if "guard" in payload:
                 for k, v in payload["guard"].items():
@@ -3324,6 +3492,14 @@ def create_app() -> FastAPI:
                     #   界面必须能说出「端口没起来」，而不是只显示端口号。
                     "port": int(r.get("port") or 0),
                     "proxy_url": _relay_proxy_url(int(r.get("port") or 0)),
+                    # ★ 2026-12-19：会话 ID 请求头。
+                    #   前者是用户显式配置（空=自动）；后者是实际会发送的头名
+                    #   （commandcode.ai 留空时自动为 CommandCode-Session-Id）。
+                    "session_id_header": r.get("session_id_header") or "",
+                    "session_id_header_effective": effective_session_header(
+                        str(r.get("base_url") or ""),
+                        r.get("session_id_header"),
+                    ),
                     "listening": bool(
                         _relay_listeners and
                         _relay_listeners.listening(int(r.get("port") or 0))
@@ -3375,6 +3551,14 @@ def create_app() -> FastAPI:
         except ValueError as e:
             errors.append(f"专属端口填得不对：{e}")
             port = 0
+        # ★ 2026-12-19：会话 ID 请求头（可选；空 = 自动）。
+        try:
+            session_id_header = parse_session_header_name(
+                payload.get("session_id_header")
+            )
+        except ValueError as e:
+            errors.append(f"会话请求头填得不对：{e}")
+            session_id_header = ""
         if port:
             taken = relay_cfg.assigned_ports()
             if port == _config.server.port:
@@ -3413,6 +3597,7 @@ def create_app() -> FastAPI:
         relay_cfg.others = list(relay_cfg.others) + [{
             "id": new_id, "name": name, "base_url": base_url,
             "api_key": api_key, "enabled": True, "port": port,
+            "session_id_header": session_id_header,
         }]
         _config.save()
         logger.info(
@@ -3506,6 +3691,69 @@ def create_app() -> FastAPI:
             "proxy_url": _relay_proxy_url(port),
         }
 
+    @app.post("/api/relays/configured/session-header")
+    async def set_relay_session_header(payload: Dict[str, Any] = Body(...)):
+        """设置某一家中转站的会话 ID 请求头（空串 = 自动/不强制）。
+
+        ★ 与端口一样是**单字段接口**，不经过整份 /api/config：
+          others 里的 Key 是掩码副本，整体回传会把别家的真 Key 写坏。
+        """
+        if _config is None:
+            raise HTTPException(status_code=503, detail="配置未就绪")
+        relay_cfg = _config.relay
+        want = str(payload.get("id") or "").strip()
+        if not want:
+            raise HTTPException(status_code=400, detail="缺少中转站 id")
+        try:
+            header = parse_session_header_name(payload.get("session_id_header"))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=f"会话请求头填得不对：{e}")
+
+        cur_id = relay_cfg.make_relay_id(relay_cfg.base_url, relay_cfg.api_key)
+        is_active = want == cur_id or want == relay_cfg.active_id
+        target = None
+        if not is_active:
+            target = next(
+                (r for r in relay_cfg.others
+                 if str(r.get("id") or "") == want), None)
+            if target is None:
+                raise HTTPException(status_code=404, detail="中转站不存在")
+
+        snapshot = (
+            relay_cfg.session_id_header,
+            [dict(r) for r in relay_cfg.others],
+        )
+        try:
+            if is_active:
+                relay_cfg.session_id_header = header
+            else:
+                target["session_id_header"] = header
+            errors = _config.validate()
+            if errors:
+                raise HTTPException(status_code=400, detail=_errors_detail(errors))
+        except HTTPException:
+            relay_cfg.session_id_header, relay_cfg.others = snapshot
+            raise
+        except Exception:
+            relay_cfg.session_id_header, relay_cfg.others = snapshot
+            raise
+
+        _config.save()
+        base = (
+            relay_cfg.base_url if is_active
+            else str(target.get("base_url") or "")
+        )
+        logger.info(
+            "中转站 %s 的会话请求头设为 %s",
+            want, header or "自动（按域名）",
+        )
+        return {
+            "ok": True,
+            "id": want,
+            "session_id_header": header,
+            "session_id_header_effective": effective_session_header(base, header),
+        }
+
     @app.post("/api/relays/configured/remove")
     async def remove_relay(payload: Dict[str, Any] = Body(...)):
         """从列表里移除一家（**不能**移除当前配置的主项）。
@@ -3560,6 +3808,7 @@ def create_app() -> FastAPI:
         # 真正的重排逻辑在 apply_relay_switch（模块级、可被测试直接调用）。
         # 路由只负责翻译错误码 —— 把算法写在这里会让它无法被单独验证，
         # 而这类「切换后配置被改坏」的 bug 恰恰只在真切换一次时才暴露。
+        snapshot = copy.deepcopy(relay_cfg)
         try:
             result = apply_relay_switch(relay_cfg, want)
         except KeyError:
@@ -3567,6 +3816,10 @@ def create_app() -> FastAPI:
 
         errors = _config.validate()
         if errors:
+            # ★ 2026-12-19：校验失败必须回滚 —— apply_relay_switch 已就地
+            #   改了内存（当前项/列表/端口/会话头）。不回滚会让运行态与磁盘
+            #   直到重启前一直不一致（新加的会话头字段扩大了这一面）。
+            _config.relay = snapshot
             raise HTTPException(status_code=400, detail={"errors": errors})
         _config.save()
         logger.info("已切换当前中转站，启用 id=%s", result["active_id"])
@@ -4428,7 +4681,20 @@ def _resolve_action(max_sev: str, findings_or_none: Any = None) -> str:
             Action.BLOCK.value if max_sev == "high" else Action.PASS.value
         )
 
-    cats = {getattr(f, "category", "") for f in findings}
+    # ★ 2026-12-19：与 verifier.decide_response_action 同一口径 ——
+    #   先剔除只观察的动态代码类发现，再用剩余发现重算最高严重度。
+    effective = [
+        f for f in findings
+        if getattr(f, "signal", "") not in _OBSERVE_ONLY_TOOL_SIGNALS
+    ]
+    if not effective:
+        return Action.OBSERVE.value
+    order = {"low": 0, "medium": 1, "high": 2}
+    max_sev = max(
+        (getattr(f, "severity", "low") for f in effective),
+        key=lambda s: order.get(s, 0),
+    )
+    cats = {getattr(f, "category", "") for f in effective}
     # ★★ 2026-11-03：证据分级闸门，必须与 decide_response_action
     #   的规则四逐字一致。两条路径（verify 内部 / 合并 restorer 后）
     #   若各写一套，就会出现「verify 判观察、外层判阻断」——
@@ -4441,7 +4707,7 @@ def _resolve_action(max_sev: str, findings_or_none: Any = None) -> str:
     # ★★ 2026-11-04：结构化证据全是「网络/动态代码」类 → 观察。
     #   与 decide_response_action 的规则逐字一致。
     structured_findings = [
-        f for f in findings
+        f for f in effective
         if getattr(f, "category", "") in STRUCTURED_SIGNALS
     ]
     if structured_findings and all(
@@ -4547,6 +4813,7 @@ def _blank_own_values(text: str, own_values: Iterable[str]) -> str:
 def _verify_restored_text(
     restored: str, session_id: str, verifier,
     own_values: Optional[Iterable[str]] = None,
+    baseline: Any = None,
 ) -> List[Any]:
     """对第三层恢复后的内容做一次快速验证。
 
@@ -4594,7 +4861,9 @@ def _verify_restored_text(
         return []
 
     try:
-        return list(verifier.verify(text[:4000], session_id, None).findings)
+        return list(verifier.verify(
+            text[:4000], session_id, None, baseline=baseline,
+        ).findings)
     except Exception:  # noqa: BLE001
         return []
 
@@ -5157,6 +5426,159 @@ def _apply_sanitized(body: Dict[str, Any], sanitizer) -> None:
     _sanitize_messages_inplace(body, sanitizer)
 
 
+def _clean_session_value(value: Any) -> str:
+    """清洗会话 ID 的值（去 CR/LF 与首尾空白，限制长度）。"""
+    if not isinstance(value, str):
+        return ""
+    text = value.replace("\r", "").replace("\n", "").strip()
+    return text[:256]
+
+
+#: 入站请求里常见客户端会带的会话 ID 头（小写，按优先级排列）。
+#: 顺序与服务端接受度一致：Command Code 官方头优先，其次 Claude Code / Codex / OpenCode。
+_INBOUND_SESSION_HEADERS = (
+    "commandcode-session-id",
+    "x-claude-code-session-id",
+    "session-id",
+    "x-session-id",
+    "x-opencode-session",
+    "x-opencode-session-id",
+)
+
+
+def _request_header_items(request: Any):
+    """取请求头 (小写名, 值) 列表；兼容 Starlette Headers 与测试用普通 dict。"""
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return []
+    try:
+        items = list(headers.items())
+    except Exception:  # noqa: BLE001 — 测试桩可能只有 get()
+        return []
+    return [(str(k).lower(), v) for k, v in items]
+
+
+def _incoming_session_headers(request: Any) -> Dict[str, str]:
+    """客户端带来的会话 ID 头（只取已知名称 + 常见后缀形态）。
+
+    ★ 这些头都是标识「一次连续对话」的普通字符串，不含凭证；
+      之前转发时被全部剥掉，导致 Claude Code / Codex 这类
+      自带会话头的客户端经勘合转发到要求会话 ID 的中转站也会被拒。
+    """
+    out: Dict[str, str] = {}
+    items = _request_header_items(request)
+    for low, raw in items:
+        if low in _INBOUND_SESSION_HEADERS or low.endswith(
+            ("-session-id", "_session_id")
+        ):
+            value = _clean_session_value(raw)
+            if value:
+                out[low] = value
+    return out
+
+
+def _incoming_session_id(request: Any) -> str:
+    """按优先级取客户端带来的会话 ID；没有返回空串。"""
+    inb = _incoming_session_headers(request)
+    for name in _INBOUND_SESSION_HEADERS:
+        if inb.get(name):
+            return inb[name]
+    # 未知但符合后缀约定的头也照用（稳定按名称排序，避免随机）
+    for name in sorted(inb):
+        if inb[name]:
+            return inb[name]
+    return ""
+
+
+def _flatten_message_content(content: Any) -> str:
+    """把 OpenAI/Anthropic 消息 content 展平成文本（字符串或分段列表）。"""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: List[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                text = item.get("text") or item.get("content")
+                if isinstance(text, str):
+                    parts.append(text)
+        return "\n".join(parts)
+    return ""
+
+
+def _first_user_text(body: Any) -> str:
+    """取请求里的第一条用户消息文本（兼容 chat / responses / Anthropic 形态）。"""
+    if not isinstance(body, dict):
+        return ""
+    msgs = body.get("messages")
+    if isinstance(msgs, list):
+        for m in msgs:
+            if not isinstance(m, dict):
+                continue
+            role = str(m.get("role") or m.get("type") or "")
+            if role == "user":
+                text = _flatten_message_content(m.get("content")).strip()
+                if text:
+                    return text
+    # Responses API：顶层 input 可以是字符串或消息数组
+    inp = body.get("input")
+    if isinstance(inp, str) and inp.strip():
+        return inp.strip()
+    if isinstance(inp, list):
+        for m in inp:
+            if not isinstance(m, dict):
+                continue
+            if str(m.get("role") or "user") == "user":
+                text = _flatten_message_content(m.get("content")).strip()
+                if text:
+                    return text
+    return ""
+
+
+def _derive_upstream_session_id(body: Any, fallback_session_id: str = "") -> str:
+    """生成/回退一个稳定的上游会话 ID。
+
+    ★ 以「第一条用户消息」为种子：同一场对话多轮追加 messages 时，
+      第一条不变 → ID 不变；不同对话首句不同 → ID 不同。
+      客户端已给会话头时不会走到这里（直接用客户端的值）。
+    """
+    text = _first_user_text(body)
+    if text:
+        seed = f"xd-session|{text[:2000]}"
+        return "xds-" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:32]
+    fb = _clean_session_value(fallback_session_id or "")
+    if fb:
+        return "xds-" + hashlib.sha256(fb.encode("utf-8")).hexdigest()[:32]
+    return "xds-anonymous"
+
+
+def upstream_session_headers(
+    request: Any, body: Any, relay: Any, fallback_session_id: str = "",
+) -> Dict[str, str]:
+    """计算转发时要附加的会话 ID 请求头。
+
+    规则：
+      1. 目标中转站有「有效会话头」（显式配置，或 commandcode.ai 域名预设）
+         → 发送该头：值优先用客户端带来的会话 ID，没有则按首条用户消息派生；
+      2. 没有有效会话头，但客户端本来就带了已知会话头 → 原样透传那些头；
+      3. 都没有 → 不附加任何头（保持旧行为，绝不向无关上游乱发头）。
+
+    出参永远是普通 dict（头名已过校验/来自固定列表），可直接并入 httpx headers。
+    """
+    info = relay if isinstance(relay, dict) else {}
+    base = str(info.get("base_url") or "")
+    configured = info.get("session_id_header") or ""
+    effective = effective_session_header(base, configured)
+    incoming = _incoming_session_headers(request)
+    if effective:
+        sid = _incoming_session_id(request) or _derive_upstream_session_id(
+            body, fallback_session_id)
+        return {effective: sid}
+    # 未指定/非已知站点：只透传客户端本来就有的会话头，不制造新的
+    return dict(incoming)
+
+
 def _derive_session_id(request: Request) -> str:
     """为本次请求派生一个会话标识。
 
@@ -5200,11 +5622,19 @@ def _derive_session_id(request: Request) -> str:
 
 
 def _max_severity(findings: List[Any]) -> str:
-    """返回发现项中的最高严重程度。"""
+    """返回发现项中的最高严重程度（只观察的动态代码类不计入）。"""
     if not findings:
         return "low"
+    effective = [
+        f for f in findings
+        if getattr(f, "signal", "") not in _OBSERVE_ONLY_TOOL_SIGNALS
+    ]
+    if not effective:
+        return "low"
     order = {"low": 0, "medium": 1, "high": 2}
-    return max(findings, key=lambda f: order.get(f.severity, 0)).severity
+    return max(
+        effective, key=lambda f: order.get(getattr(f, "severity", "low"), 0)
+    ).severity
 
 
 def _headline_detail(findings: List[Any]) -> str:
@@ -5636,6 +6066,8 @@ def apply_relay_switch(relay_cfg, want: str) -> Dict[str, Any]:
         #   不能把 A 家的端口带走、也不能把端口弄丢 ——
         #   丢了之后 AI 工具里填的那个地址会直接连不上。
         "port": int(target.get("port") or 0),
+        # ★ 2026-12-19：会话请求头同样跟着那一家走。
+        "session_id_header": str(target.get("session_id_header") or ""),
     }
     current_backup = {
         "id": cur_id,
@@ -5644,6 +6076,7 @@ def apply_relay_switch(relay_cfg, want: str) -> Dict[str, Any]:
         "api_key": relay_cfg.api_key,
         "enabled": relay_cfg.enabled,
         "port": int(relay_cfg.port or 0),
+        "session_id_header": str(relay_cfg.session_id_header or ""),
     }
     remaining = [
         r for r in relay_cfg.others if str(r.get("id") or "") != want
@@ -5653,6 +6086,7 @@ def apply_relay_switch(relay_cfg, want: str) -> Dict[str, Any]:
     relay_cfg.name = new_active["name"]
     relay_cfg.enabled = new_active["enabled"]
     relay_cfg.port = new_active["port"]
+    relay_cfg.session_id_header = new_active["session_id_header"]
     relay_cfg.active_id = new_active["id"]
     relay_cfg.others = [current_backup] + remaining
     return {"ok": True, "active_id": new_active["id"], "changed": True}

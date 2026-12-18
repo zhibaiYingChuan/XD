@@ -127,6 +127,90 @@ def _coerce_port(value: Any) -> int:
         return 0
 
 
+# ── 上游会话 ID 请求头（★ 2026-12-19）──
+#
+# Command Code 等中转站要求请求头携带会话 ID（默认 CommandCode-Session-Id，
+# 也接受 X-Claude-Code-Session-Id / session-id / x-session-id 等备选头）。
+# 其他中转站也可能有同类要求 —— 所以做成**逐中转站可配置**的请求头名，
+# 并内置对已知站点的自动识别，不让功能只适配一家。
+#
+# 为什么必须校验头名：
+#   这是用户可填字段，若允许 CR/LF 或空白，就能向 httpx 注入任意请求头
+#   （甚至覆盖 Authorization）；若允许 Content-Type / Host 等引擎自用头，
+#   也会破坏转发。只接受 RFC 7230 token 字符，并拒绝保留头名。
+_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+\-.^_`|~]+$")
+_RESERVED_HEADER_NAMES = frozenset({
+    "authorization", "proxy-authorization", "host", "content-length",
+    "content-type", "content-encoding", "transfer-encoding", "connection",
+    "upgrade", "te", "trailer", "cookie", "set-cookie", "keep-alive",
+    "accept", "accept-encoding", "origin", "x-api-key",
+})
+#: 已知需要会话 ID 的中转站域名后缀 → 默认请求头名。
+#: 只作为「留空时自动」的默认值；显式填写始终优先。
+_SESSION_HEADER_PRESETS = {
+    "commandcode.ai": "CommandCode-Session-Id",
+}
+
+
+def parse_session_header_name(value: Any) -> str:
+    """校验并规范化「会话 ID 请求头」名称；空值表示不显式设置。
+
+    非法值抛 ValueError —— 与 parse_relay_port 同一口径：
+    保存时显式报错，而不是静默丢弃后让用户以为生效了。
+    """
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError("请求头名称必须是字符串")
+    text = value.strip()
+    if not text:
+        return ""
+    if len(text) > 64:
+        raise ValueError("请求头名称过长（最多 64 个字符）")
+    if not _HEADER_NAME_RE.match(text):
+        raise ValueError("请求头名称只能含字母、数字与 -_. 等 token 字符，不能有空格或换行")
+    if text.lower() in _RESERVED_HEADER_NAMES:
+        raise ValueError(f"请求头「{text}」是引擎自用头，不能拿来发会话 ID")
+    return text
+
+
+def default_session_header_for_base(base_url: str) -> str:
+    """按中转站地址得到的默认会话请求头（没有则空串）。"""
+    raw = str(base_url or "").strip()
+    if not raw:
+        return ""
+    try:
+        from urllib.parse import urlparse
+        host = (urlparse(raw).hostname or "").strip().lower().rstrip(".")
+    except Exception:  # noqa: BLE001 — 畸形地址不应让配置加载崩掉
+        host = ""
+    if not host:
+        return ""
+    for suffix, header in _SESSION_HEADER_PRESETS.items():
+        if host == suffix or host.endswith("." + suffix):
+            return header
+    return ""
+
+
+def effective_session_header(base_url: str, configured: Any = "") -> str:
+    """实际应当发送的会话头名：显式配置优先，否则用域名预设。
+
+    配置里的头名非法时返回空串（宁可不注入，也不能让 httpx 因坏头名
+    把整条转发打挂）；保存前 validate() 会提前报错。
+    """
+    if configured is None:
+        return default_session_header_for_base(base_url)
+    if not isinstance(configured, str):
+        return ""
+    raw = configured.strip()
+    if raw:
+        try:
+            return parse_session_header_name(raw)
+        except ValueError:
+            return ""
+    return default_session_header_for_base(base_url)
+
+
 def is_masked_key(value: Any) -> bool:
     """该值是否是掩码串，而不是真实的 API Key。
 
@@ -259,6 +343,11 @@ class RelayConfig:
     #     从主端口进来的请求 → 仍按 Key 识别，识别不到用当前启用项。
     port: int = 0
 
+    # ★ 2026-12-19：上游要求会话 ID 时的请求头名（留空 = 按域名预设自动）。
+    #   Command Code：留空即自动发 CommandCode-Session-Id；其他中转站
+    #   按其文档填对应头名即可。详见 parse_session_header_name 的说明。
+    session_id_header: str = ""
+
     def validate(self) -> List[str]:
         """校验配置，返回错误列表（空表示通过）。"""
         errors: List[str] = []
@@ -283,7 +372,26 @@ class RelayConfig:
             if not str(r.get("api_key") or ""):
                 errors.append(f"中转站「{name}」API Key 为空")
         errors.extend(self._port_errors())
+        errors.extend(self._session_header_errors())
         return errors
+
+    def _session_header_errors(self) -> List[str]:
+        """校验各中转站的会话 ID 请求头名。"""
+        errors: List[str] = []
+        for name, raw in self._session_header_items():
+            try:
+                parse_session_header_name(raw)
+            except ValueError as e:
+                errors.append(f"中转站「{name}」的会话请求头设置不对：{e}")
+        return errors
+
+    def _session_header_items(self):
+        """逐条产出 (显示名, 会话请求头原值)，供校验与界面共用。"""
+        yield self.name or "未命名", self.session_id_header
+        for i, r in enumerate(self.others):
+            if not isinstance(r, dict):
+                continue
+            yield str(r.get("name") or f"#{i + 1}"), r.get("session_id_header", "")
 
     def _port_errors(self) -> List[str]:
         """专属端口的合法性：范围、重复。
@@ -352,10 +460,16 @@ class RelayConfig:
             "api_key": self.api_key,
             "enabled": self.enabled,
             "port": _coerce_port(self.port),
+            "session_id_header": self.session_id_header or "",
             "active": True,
         }
         rest = [
-            {**r, "port": _coerce_port(r.get("port", 0)), "active": False}
+            {
+                **r,
+                "port": _coerce_port(r.get("port", 0)),
+                "session_id_header": r.get("session_id_header") or "",
+                "active": False,
+            }
             for r in self.others if isinstance(r, dict)
         ]
         return [cur] + rest
@@ -548,18 +662,22 @@ class PersonalConfig:
             errors.extend(self.guard.validate())
         if "storage" in scopes:
             errors.extend(self.storage.validate())
-        if "relay" in scopes and self.relay.enabled:
-            errors.extend(self.relay.validate())
-            # ★ 专属端口不能与主端口相同：主端口已有唯一语义
-            #   （按 Key 识别 / 未识别用当前启用项），
-            #   再把它分配给某一家会让「从主端口进来的请求到底发给谁」
-            #   变成两套规则打架。
-            for name, raw in self.relay._port_items():
-                if _coerce_port(raw) == self.server.port:
-                    errors.append(
-                        f"中转站「{name}」的端口 {self.server.port} "
-                        "与勘合主端口相同，请换一个（例如 18801）"
-                    )
+        if "relay" in scopes:
+            if self.relay.enabled:
+                errors.extend(self.relay.validate())
+                # ★ 专属端口不能与主端口相同：主端口已有唯一语义
+                #   （按 Key 识别 / 未识别用当前启用项），
+                #   再把它分配给某一家会让「从主端口进来的请求到底发给谁」
+                #   变成两套规则打架。
+                for name, raw in self.relay._port_items():
+                    if _coerce_port(raw) == self.server.port:
+                        errors.append(
+                            f"中转站「{name}」的端口 {self.server.port} "
+                            "与勘合主端口相同，请换一个（例如 18801）"
+                        )
+            else:
+                # 即使整段 relay 停用，非法会话头名也不该被静默写进配置。
+                errors.extend(self.relay._session_header_errors())
         return errors
 
     def is_valid(self) -> bool:

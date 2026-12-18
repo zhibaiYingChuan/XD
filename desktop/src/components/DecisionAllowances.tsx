@@ -42,7 +42,7 @@ export default function DecisionAllowances() {
   const revoke = async (item: DecisionAllowance) => {
     if (busy) return;
     const ok = await confirmDialog(
-      t('撤销后，这组高危判据会重新弹窗询问。确定撤销吗？'),
+      t('撤销后，这类高危判据会重新弹窗询问。确定撤销吗？'),
     );
     if (!ok) return;
     setBusy(item.fingerprint);
@@ -60,7 +60,7 @@ export default function DecisionAllowances() {
     <div className="card" id="sec-decision-allowance">
       <div className="card-title">{t('高危拦截放行记录')}</div>
       <div className="field-hint">
-        {t('你在拦截弹窗里选过「始终允许」的判据会列在这里。撤销后，同类拦截会重新询问你。')}
+        {t('你在拦截弹窗里选过「始终允许此类」的规则会列在这里（按规则名记录，不限具体内容片段）。撤销后，同类拦截会重新询问你。')}
       </div>
       {loading ? (
         <div className="loading" style={{ marginTop: 10 }}>
@@ -69,7 +69,7 @@ export default function DecisionAllowances() {
         </div>
       ) : items.length === 0 ? (
         <div className="muted" style={{ marginTop: 8 }}>
-          {t('还没有「始终允许」的记录。')}
+          {t('还没有「始终允许此类」的记录。')}
         </div>
       ) : (
         <div style={{ marginTop: 8 }}>

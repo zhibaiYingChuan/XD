@@ -66,9 +66,11 @@ dangerous_commands:
     label: SQL 截断表
   # 2026-11-03 误报修复：前面紧邻 `.` 的是方法调用（re.exec / model.eval），
   # 不是动态代码执行。旧写法把 `re.exec(s)` 判成 high。
-  - pattern: '(?<!\.)\beval\s*\('
+  # 2026-12-09 三次误报（日志 #69505）：`function Eval([string]$js)` 是函数定义，
+  # 不是调用。定义关键字（function/def/func/fn）后面跟的名字一律不算执行。
+  - pattern: '(?<!\.)(?<!function )(?<!def )(?<!func )(?<!fn )\beval\s*\('
     label: 动态代码执行 eval
-  - pattern: '(?<!\.)\bexec\s*\('
+  - pattern: '(?<!\.)(?<!function )(?<!def )(?<!func )(?<!fn )\bexec\s*\('
     label: 动态代码执行 exec
   # 2026-11-03 同类加固：以下四条原本用 `[^\n]*`，会跨过 `&` 把后续命令
   # 里的片段算到前一条命令头上（与 del 通配符同一类误报）。

@@ -344,7 +344,40 @@ class TestDangerousCommandSyntaxFacts:
     """
 
     def _hit(self, cmd: str) -> bool:
-        return any(re.search(pat, cmd) for pat, _ in vf._BUILTIN_DANGEROUS_COMMANDS)
+        # 与生产 _rules() 一致：编译内置回退规则时默认 re.IGNORECASE，
+        # 这样 `Function Eval` 这类大小写变体也是真断言，不是空过。
+        return any(
+            re.search(pat, cmd, re.IGNORECASE)
+            for pat, _ in vf._BUILTIN_DANGEROUS_COMMANDS
+        )
+
+    def test_function_definition_is_not_dynamic_execution(self):
+        """函数定义不是动态执行（2026-12-09 日志 #69505 实测）。
+
+        PowerShell 脚本里写 `function Eval([string]$js) { ... }` 定义了一个
+        辅助函数，被判成「动态代码执行 eval」high 并扣住工具调用，
+        AI 干到一半被打断。定义关键字后面的名字不算调用。
+        """
+        for text in (
+            "function Eval([string]$js) { $b = '{\"js\":' + $js }",
+            "function Eval { param($x) }",
+            "def eval(x): return x",
+            "func eval(s string) string { return s }",
+            "fn eval(x: i32) -> i32 { x }",
+            "export function exec(cmd) { }",
+        ):
+            assert not self._hit(text), f"函数定义被判成动态执行：{text}"
+
+    def test_real_eval_call_still_high(self):
+        """真正的 eval/exec 调用仍然必须命中 —— 不能把规则改瘫。"""
+        for text in (
+            "eval(userInput)",
+            "x = eval(payload)",
+            "exec('import os')",
+            "await eval(`code`)",
+            "const r = exec(cmd)",
+        ):
+            assert self._hit(text), f"真实调用漏放了：{text}"
 
     def test_container_rm_is_not_file_deletion(self):
         assert not self._hit("docker rm -f mycontainer")

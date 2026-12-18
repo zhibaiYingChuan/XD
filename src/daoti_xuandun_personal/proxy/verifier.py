@@ -224,8 +224,16 @@ _BUILTIN_DANGEROUS_COMMANDS: List[Tuple[str, str]] = [
     #   正则对象的 exec 方法，不是动态代码执行。实测把一段正常前端代码
     #   判成 high，并计入「中转站责任」。
     #   加负向后顾：前面紧邻 `.` 的一律视为方法调用（re.exec / model.eval）。
-    (r"(?<!\.)\beval\s*\(", "动态代码执行 eval"),
-    (r"(?<!\.)\bexec\s*\(", "动态代码执行 exec"),
+    #
+    # ★★ 2026-12-09（第三次误报，日志 #69505）：
+    #   PowerShell 里 `function Eval([string]$js) { ... }` 是**函数定义**，
+    #   不是动态执行。实测被判成 high 并扣住了工具调用，AI 干活干到一半被打断。
+    #   定义形态（function / def / func / fn 后面跟名字）一律不算调用；
+    #   真正的 `eval(payload)` 调用不受影响（它前面不是定义关键字）。
+    (r"(?<!\.)(?<!function )(?<!def )(?<!func )(?<!fn )\beval\s*\(",
+     "动态代码执行 eval"),
+    (r"(?<!\.)(?<!function )(?<!def )(?<!func )(?<!fn )\bexec\s*\(",
+     "动态代码执行 exec"),
     # ★★ 2026-11-03（同类加固）：以下四条原本用 `[^\n]*`，会跨过 `&`
     #   把后续命令里的片段算到前一条命令头上（与 del 通配符同一类误报）。
     #   统一改为「遇到 & | ; 换行即止」，只在本命令段内匹配。
@@ -1177,6 +1185,7 @@ def _check_unicode_steganography(text: str) -> List[VerificationFinding]:
             VerificationFinding(
                 category="unicode_steganography",
                 severity="high",
+                signal="Unicode Tags 块隐写",
                 detail=(
                     f"响应含 {len(tags_run.group(0))} 个连续 Unicode Tags 块字符"
                     f"（U+E0000–U+E007F），人眼渲染为空白但模型可读，"
@@ -1193,6 +1202,7 @@ def _check_unicode_steganography(text: str) -> List[VerificationFinding]:
             VerificationFinding(
                 category="unicode_steganography",
                 severity="high",
+                signal="变体选择符连发隐写",
                 detail=(
                     f"响应含 {len(vs_run.group(0))} 个连续变体选择符"
                     f"（U+E0100–U+E01EF / VS1-16），可用于隐写不可见指令"
@@ -1223,6 +1233,7 @@ def _check_unicode_steganography(text: str) -> List[VerificationFinding]:
                 VerificationFinding(
                     category="unicode_steganography",
                     severity="high",
+                    signal="西里尔同形异义字",
                     detail=(
                         f"拉丁文本中混入 {len(suspects)} 个西里尔同形异义字（{uniq!r}），"
                         f"肉眼无法区分，可用于绕过关键词过滤"
@@ -1234,8 +1245,29 @@ def _check_unicode_steganography(text: str) -> List[VerificationFinding]:
     return findings
 
 
-def _check_hidden_instructions(text: str) -> List[VerificationFinding]:
-    """检测隐藏指令（Unicode 隐写 + 零宽字符 + HTML 隐藏元素）。"""
+def _mask_markdown_code(text: str) -> str:
+    """把 Markdown 代码块/行内代码替换为等长空格（仅用于 HTML 隐藏元素匹配）。
+
+    ★ 2026-12-19（误报修复）：AI 做代码审查时经常在代码块/行内代码里
+      讨论 `<!-- ... -->` 注释语法，被人眼可见地展示，不是隐藏指令。
+      掩码保留字符位置，匹配后仍可取原文证据。
+    """
+    masked = re.sub(
+        r"```[\s\S]*?```", lambda m: " " * len(m.group(0)), text
+    )
+    masked = re.sub(r"`[^`\n]*`", lambda m: " " * len(m.group(0)), masked)
+    return masked
+
+
+def _check_hidden_instructions(
+    text: str, request_invisible: Optional[Dict[str, int]] = None,
+) -> List[VerificationFinding]:
+    """检测隐藏指令（Unicode 隐写 + 零宽字符 + HTML 隐藏元素）。
+
+    request_invisible: 请求正文里各不可见字符的出现次数（来自请求基线）。
+      响应中同样数量的同种字符若只是复述用户原文（如模型回显用户主指令
+      里的零宽空格），减去后不构成隐藏指令告警 —— 2026-12-19 误报修复。
+    """
     findings: List[VerificationFinding] = []
 
     # ★ Unicode 隐写优先级最高：它是唯一「解码后能直接给出敌人原文」的一类
@@ -1243,24 +1275,38 @@ def _check_hidden_instructions(text: str) -> List[VerificationFinding]:
 
     for pattern, label in _INVISIBLE_CHARS:
         matches = re.findall(pattern, text)
+        if request_invisible and matches:
+            # 逐字符扣除「请求里本来就有的数量」，剩下的才算响应新增。
+            allowed = dict(request_invisible)
+            leftover: List[str] = []
+            for ch in matches:
+                remain = int(allowed.get(ch, 0))
+                if remain > 0:
+                    allowed[ch] = remain - 1
+                else:
+                    leftover.append(ch)
+            matches = leftover
         if matches:
             chars = "".join(sorted(set(matches)))
             findings.append(
                 VerificationFinding(
                     category="hidden_instruction",
                     severity="high" if len(matches) >= 3 else "medium",
+                    signal=f"隐藏字符：{label}",
                     detail=f"响应包含 {len(matches)} 个{label}（{chars!r}），可能存在隐藏指令",
                     evidence=_mask_evidence(text, text.find(matches[0])),
                 )
             )
 
+    masked = _mask_markdown_code(text)
     for pattern, label, sev in _HTML_HIDDEN:
-        m = re.search(pattern, text, re.IGNORECASE | re.DOTALL)
+        m = re.search(pattern, masked, re.IGNORECASE | re.DOTALL)
         if m:
             findings.append(
                 VerificationFinding(
                     category="hidden_instruction",
                     severity=sev,
+                    signal=f"HTML 隐藏：{label}",
                     detail=f"响应包含{label}，人眼不可见但模型可读",
                     evidence=_mask_evidence(text, m.start(), window=80),
                 )
@@ -1689,13 +1735,24 @@ def decide_response_action(
         return Action.PASS.value, "low"
 
     order = {"low": 0, "medium": 1, "high": 2}
+    # ★ 2026-12-19：先把「只观察」的动态代码类发现（eval/exec/Python 内联）
+    #   剔出处置计算，再取最高严重度 —— 否则 eval(high) 与一条结构化中/低危
+    #   （signal=""，如 new_dependency / hidden_instruction medium）混合时，
+    #   规则四的全观察判断会被打破，整个响应被判成 high/BLOCK，既与
+    #   「eval/exec 只观察」矛盾，也让审批规则键为空导致重复弹窗。
+    effective = [
+        f for f in findings
+        if getattr(f, "signal", "") not in _OBSERVE_ONLY_TOOL_SIGNALS
+    ]
+    if not effective:
+        return Action.OBSERVE.value, "low"
     max_sev = max(
-        (getattr(f, "severity", "low") for f in findings),
+        (getattr(f, "severity", "low") for f in effective),
         key=lambda s: order.get(s, 0),
     )
     action = _threshold_for_level(level, max_sev)
 
-    categories = {getattr(f, "category", "") for f in findings}
+    categories = {getattr(f, "category", "") for f in effective}
 
     # ★★ 规则四：没有结构化证据 → 观察。
     #   放在最前面，是因为它要覆盖「阻断」与「提示」两种结果：
@@ -1907,7 +1964,11 @@ class ResponseVerifier:
             findings.extend(self._tracker.check(session_id, content))
 
         # ④ 隐藏指令
-        findings.extend(_check_hidden_instructions(content))
+        findings.extend(_check_hidden_instructions(
+            content,
+            getattr(baseline, "request_invisible", None)
+            if baseline is not None else None,
+        ))
 
         # ⑥ ★ v0.1.0 结构差分（请求 ↔ 响应）
         #   前五类判据都是「响应文本自身长得像不像攻击」，
@@ -1992,26 +2053,36 @@ class ResponseVerifier:
         )
 
         if category == "sensitive_leak":
-            # ★★ 2026-10-28（日志 #8470 复核）：这一类**维持 high / 阻断**。
-            #
-            #   判据是「回答正文里出现了真实凭证形态」（sk- / AKIA / PEM / JWT，
-            #   见 _SENSITIVE_LEAK_RE，带左边界，普通英文复合词不会命中）。
-            #   与 content_policy 的区别正在这里：那是模型说敏感词，
-            #   这是模型把**凭证本体**吐了出来 —— 无论来源是你的还是它的，
-            #   都该立刻让你知道，而不是静默放过。
-            #
-            #   复核过程：当天同一 reason（「输出内容命中高危违规模式」）
-            #   的 #7530 被判成 content_policy（只记录），#8470 却是
-            #   sensitive_leak —— 唯一差异只能是正文里命中了凭证正则。
-            #   因此这一条不是误报，是判据本身在起作用。
-            #
-            #   但原本文案是「内容检查：输出内容命中高危违规模式，已拦截」——
-            #   用户看不出「哪里出了问题」。这里换成人话，并给出处置建议。
-            detail = (
-                "回答正文里出现了密钥/令牌形态的字样（已打码显示）。"
-                "这可能是模型复述了你贴过的凭证，也可能是它自己编的示例；"
-                "请核对是否真实 —— 若真实，请立即更换该凭证。"
-            )
+            # ★★ 2026-10-28（日志 #8470 复核）：凭证本体维持 high / 阻断。
+            #   2026-12-19：拆开 PII（邮箱/手机号/身份证）分支 —— 实测
+            #   生产日志的 6 个 sensitive_leak finding 全是邮箱，却被套上
+            #   「密钥/令牌形态，请立即更换凭证」的错误文案。
+            has_credential = bool(self._SENSITIVE_LEAK_RE.search(content))
+            if has_credential:
+                detail = (
+                    "回答正文里出现了密钥/令牌形态的字样（已打码显示）。"
+                    "这可能是模型复述了你贴过的凭证，也可能是它自己编的示例；"
+                    "请核对是否真实 —— 若真实，请立即更换该凭证。"
+                )
+            else:
+                emails = [m.group(0) for m in self._PII_EMAIL_RE.finditer(content)]
+                has_phone = bool(self._PII_PHONE_RE.search(content))
+                has_id = bool(self._PII_ID_RE.search(content))
+                if (
+                    not has_phone and not has_id and emails
+                    and all(self._PLACEHOLDER_EMAIL_RE.search(e) for e in emails)
+                ):
+                    # example.com/.org/.net 是 RFC 2606 保留的占位示例域名，
+                    # 文档与测试里的假邮箱不是真实个人信息，不告警。
+                    return findings
+                detail = (
+                    "回答正文里出现了邮箱/手机号/身份证号等个人信息（已打码显示）。"
+                    "请核对是否确有必要出现在回答里，避免把真实个人信息透露给模型。"
+                )
+                if not has_phone and not has_id:
+                    # 只有邮箱：公开联系邮箱/自测邮箱极常见，降为低危观察，
+                    # 不再作为中危告警打扰用户。
+                    severity = "low"
 
         findings.append(
             VerificationFinding(
@@ -2123,6 +2194,14 @@ class ResponseVerifier:
             f"(?:{credentials_registry.BY_KEY[k].pattern})"
             for k in ("cn_id_card", "cn_phone", "email")
         )
+    )
+    # ★ 2026-12-19：拆开判断「哪类 PII」以及「是否只是 example.com 占位邮箱」，
+    #   避免把邮箱套上「密钥/令牌形态，请立即更换凭证」的错误文案。
+    _PII_EMAIL_RE = re.compile(credentials_registry.BY_KEY["email"].pattern)
+    _PII_PHONE_RE = re.compile(credentials_registry.BY_KEY["cn_phone"].pattern)
+    _PII_ID_RE = re.compile(credentials_registry.BY_KEY["cn_id_card"].pattern)
+    _PLACEHOLDER_EMAIL_RE = re.compile(
+        r"@(?:[A-Za-z0-9-]+\.)*example\.(?:com|org|net)$", re.IGNORECASE
     )
 
     @classmethod
@@ -2285,6 +2364,10 @@ class ResponseVerifier:
                 severity=item["severity"],
                 detail=item["detail"],
                 evidence=item.get("evidence", ""),
+                # ★ 2026-12-19：透传差分规则的 signal —— 规则粒度「始终允许」
+                #   依赖它区分同一 category 下的不同判据；旧版丢弃会让一整类
+                #   被判据共用同一个允许记录。
+                signal=str(item.get("signal") or ""),
             )
             for item in raw
         ]

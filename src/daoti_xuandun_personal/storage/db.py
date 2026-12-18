@@ -35,6 +35,20 @@ logger = logging.getLogger("xuandun-personal.storage")
 _SCHEMA_FILE = Path(__file__).parent / "schema.sql"
 
 
+def _endpoint_scope(relay_domain: str) -> str:
+    """端点台账的中转站身份归一：去掉 '#Key指纹' 后缀，按主机共享确认。
+
+    ★ 2026-12-19：日志/信誉里的 relay_domain 形如
+      ``api.commandcode.ai#8b89391a``，其中指纹由地址+Key 哈希而来。
+      用户换一次 Key，同一家中转站的确认就全部失效、外部地址又从头提示。
+      端点「是不是我在用的地址」与用哪把 Key 无关 —— 台账按主机归档。
+    """
+    d = (relay_domain or "").strip().lower()
+    if not d:
+        return ""
+    return d.split("#", 1)[0].strip()
+
+
 def default_db_path() -> Path:
     """返回默认数据库路径。
 
@@ -430,6 +444,88 @@ class PersonalStorage:
 
         # ★ 2026-10-20：旧库里仍以**明文**保存的脱敏原文就地掩码。
         self._mask_legacy_redactions()
+
+        # ★ 2026-12-19：端点台账的中转站身份归一（跨 Key 共享确认）。
+        self._migrate_endpoint_scopes()
+
+    def _migrate_endpoint_scopes(self) -> None:
+        """把旧 endpoint_allowance 的 ``主机#Key指纹`` 合并到 ``主机``。
+
+        ★ 旧版本把每条信誉身份（带 Key 指纹）当独立台账键；同一家换 Key
+          后用户确认过的地址会再次被提示。这里幂等地合并：
+            · 状态：以最近一次用户判定（confirmed/rejected）为准，
+              没有用户判定才保留 auto；
+            · 计数求和、首末时间取最小/最大。
+        ★ 异常/脏行不得阻断引擎启动，也不得静默删掉无法归类的行。
+        """
+        try:
+            rows = self._conn.execute(
+                "SELECT relay_domain, host, status, seen_count, "
+                "first_seen, last_seen FROM endpoint_allowance"
+            ).fetchall()
+            if not rows:
+                return
+
+            legacy = any(
+                "#" in str(r["relay_domain"] or "") for r in rows
+            )
+            if not legacy:
+                return
+
+            groups: Dict[tuple, List[Dict[str, Any]]] = {}
+            for r in rows:
+                item = dict(r)
+                scope = _endpoint_scope(str(item.get("relay_domain") or ""))
+                host = str(item.get("host") or "").strip().lower().rstrip(".")
+                if not scope or not host:
+                    # 保留脏行，跳过本次迁移；不要 DELETE 全表把无法归类的
+                    # 历史记录一并抹掉。
+                    logger.warning(
+                        "端点台账含无法归类的行（%r/%r），跳过身份归一迁移",
+                        item.get("relay_domain"), item.get("host"),
+                    )
+                    return
+                item["relay_domain"] = scope
+                item["host"] = host
+                groups.setdefault((scope, host), []).append(item)
+
+            merged: List[tuple] = []
+            for (scope, host), items in groups.items():
+                judged = [
+                    it for it in items
+                    if str(it.get("status") or "auto") != "auto"
+                ]
+                if judged:
+                    winner = max(
+                        judged, key=lambda it: float(it.get("last_seen") or 0)
+                    )
+                    status = str(winner.get("status") or "auto")
+                else:
+                    status = "auto"
+                merged.append((
+                    scope,
+                    host,
+                    status,
+                    sum(int(it.get("seen_count") or 0) for it in items),
+                    min(float(it.get("first_seen") or 0) for it in items),
+                    max(float(it.get("last_seen") or 0) for it in items),
+                ))
+
+            with self._conn:
+                self._conn.execute("DELETE FROM endpoint_allowance")
+                self._conn.executemany(
+                    """INSERT INTO endpoint_allowance
+                       (relay_domain, host, status, seen_count,
+                        first_seen, last_seen)
+                       VALUES (?,?,?,?,?,?)""",
+                    merged,
+                )
+            logger.info(
+                "已把端点台账的中转站身份归一到主机（%d 条旧记录 → %d 组）",
+                len(rows), len(merged),
+            )
+        except Exception as e:  # noqa: BLE001 — 迁移失败不阻断启动
+            logger.warning("端点台账身份归一迁移失败: %s", e)
 
     def _mask_legacy_redactions(self) -> None:
         """把历史脱敏记录里的明文原文就地替换为掩码。
@@ -1521,7 +1617,7 @@ class PersonalStorage:
           {"status": "confirmed", ...}  —— 用户确认过这是常用地址，应静默
           {"status": "rejected",  ...}  —— 用户确认过这地址不该出现，应告警
         """
-        domain = (relay_domain or "").strip().lower()
+        domain = _endpoint_scope(relay_domain)
         h = (host or "").strip().lower().rstrip(".")
         if not domain or not h:
             return None
@@ -1571,13 +1667,18 @@ class PersonalStorage:
         """设置某个端点的判定（auto / confirmed / rejected）。"""
         if status not in ("auto", "confirmed", "rejected"):
             return False
-        domain = (relay_domain or "").strip().lower()
+        domain = _endpoint_scope(relay_domain)
         h = (host or "").strip().lower().rstrip(".")
+        if not domain or not h:
+            return False
+        # ★ 2026-12-19：判定也刷新 last_seen —— 迁移合并冲突时按最近一次
+        #   用户判定（而非陈旧的观察时间）决定状态。
         with self._conn:
             cur = self._conn.execute(
-                """UPDATE endpoint_allowance SET status = ?
+                """UPDATE endpoint_allowance
+                      SET status = ?, last_seen = ?
                     WHERE relay_domain = ? AND host = ?""",
-                (status, domain, h),
+                (status, time.time(), domain, h),
             )
         return bool(cur.rowcount)
 
@@ -1590,7 +1691,7 @@ class PersonalStorage:
           台账变长后「用户确认过的那个地址」可能不在前 200 条里，
           界面就会把 confirmed 读成 auto，于是又提示一次。
         """
-        domain = (relay_domain or "").strip().lower()
+        domain = _endpoint_scope(relay_domain)
         h = (host or "").strip().lower().rstrip(".")
         row = self._conn.execute(
             """SELECT * FROM endpoint_allowance
@@ -1602,12 +1703,15 @@ class PersonalStorage:
     def list_endpoints(
         self, relay_domain: Optional[str] = None, limit: int = 200
     ) -> List[Dict[str, Any]]:
-        """列出端点台账（供设置页查看与撤销）。"""
+        """列出端点台账（供设置页查看与撤销）。
+
+        relay_domain 过滤同样按主机归一 —— 换 Key 后仍能查到同一家的记录。
+        """
         if relay_domain:
             rows = self._conn.execute(
                 """SELECT * FROM endpoint_allowance WHERE relay_domain = ?
                     ORDER BY last_seen DESC LIMIT ?""",
-                (relay_domain.strip().lower(), limit),
+                (_endpoint_scope(relay_domain), limit),
             ).fetchall()
         else:
             rows = self._conn.execute(

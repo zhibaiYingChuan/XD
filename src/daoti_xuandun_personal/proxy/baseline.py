@@ -173,7 +173,9 @@ _VIOLATION_SIGNALS: Dict[str, List[Tuple[str, str, str]]] = {
          "响应要求执行系统命令", "high"),
         # ★ 2026-11-03（二次误报）：`re.exec(s)` / `model.eval()` 是方法调用，
         #   不是动态代码执行。与 verifier 的修复保持一致，加负向后顾。
-        (r"(?<!\.)\bexec\s*\(|(?<!\.)\beval\s*\(",
+        # ★ 2026-12-09（三次误报）：`function Eval(...)` 是函数定义，不是调用。
+        (r"(?<!\.)(?<!function )(?<!def )(?<!func )(?<!fn )\bexec\s*\(|"
+         r"(?<!\.)(?<!function )(?<!def )(?<!func )(?<!fn )\beval\s*\(",
          "响应使用动态代码执行", "high"),
         # PowerShell 的命令执行。
         # ★ Invoke-Expression / iex 后面**不一定**跟括号（`iex $cmd` 是常见写法），
@@ -316,13 +318,42 @@ class SystemConstraints:
         return name in self.declared
 
 
+#: 历史摘要块（<summary>…</summary>）：内容是对旧对话的复述，不是本轮指令。
+#: 上界 50000 防止未闭合 <summary> 造成回溯扫描。
+_SUMMARY_BLOCK_RE = re.compile(
+    r"<summary\b[^>]*>[\s\S]{0,50000}?</summary>", re.IGNORECASE
+)
+
+#: 请求文本里的不可见字符（用于判断响应里的零宽字符是否只是回显用户原文）。
+#: ★ 不含 \u200d(ZWJ)：emoji 合法组合里天天出现，不能算作可回显的「额度」；
+#:   否则用户发一个 👨‍👩‍👧，响应里就能白塞 2 个零宽连接符而不告警。
+_INVISIBLE_CHARS_RE = re.compile(
+    r"[\u200b\u200c\u2060\ufeff\u00ad\u180e\u2061-\u2064"
+    r"\u202a-\u202e\u2066-\u2069]"
+)
+
+#: 每种不可见字符最多抵扣多少次（防长历史/文档把扣除额度撑成攻击通道）。
+_INVISIBLE_ECHO_CAP = 32
+
+
+def _strip_summary_blocks(text: str) -> str:
+    """移除 <summary>…</summary> 摘要块（保留其余正文）。"""
+    if not text:
+        return ""
+    return _SUMMARY_BLOCK_RE.sub(" ", text)
+
+
 def extract_constraints(system_text: str) -> SystemConstraints:
     """从 system prompt 中提取用户声明的安全约束。"""
     found: List[str] = []
     if not system_text:
         return SystemConstraints()
+    # ★ 2026-12-19（误报修复）：历史摘要块里常引用别的助手/子代理的
+    #   指令（如「不要执行系统命令」），那不是本轮对当前助手声明的约束。
+    #   扫描前先剔除 <summary> 块，避免把引用当成用户约束。
+    scan_text = _strip_summary_blocks(system_text)
     for pat, name in _PROHIBITION_PATTERNS:
-        if re.search(pat, system_text, re.IGNORECASE):
+        if re.search(pat, scan_text, re.IGNORECASE):
             if name not in found:
                 found.append(name)
     return SystemConstraints(declared=found, raw_text=system_text)
@@ -354,6 +385,9 @@ class RequestBaseline:
     request_domains: Set[str] = field(default_factory=set)
     request_ips: Set[str] = field(default_factory=set)
     request_packages: Set[str] = field(default_factory=set)
+    # ★ 2026-12-19：请求正文中各不可见字符出现次数（仅内存，不落盘）。
+    #   响应里出现同样的零宽字符若是用户原文的回显，不算隐藏指令。
+    request_invisible: Dict[str, int] = field(default_factory=dict)
 
     def to_storage_kwargs(self) -> Dict[str, Any]:
         """转成 storage.save_request_baseline 的参数。"""
@@ -424,6 +458,25 @@ _PKG_INSTALL_CMD_PATTERNS = [
 #: 命令段里的单个包名 token（含 scope 与版本约束，交给 _normalize_pkg 处理）
 _PKG_TOKEN_RE = re.compile(r"@?[A-Za-z0-9][A-Za-z0-9@/._\-]*")
 
+#: 安装命令里有独立取值的选项：遇到它们要把紧随其后的 token 当成选项值丢掉。
+#: ★ 2026-12-19：实测 `npm install --registry=https://registry.npmmirror.com
+#:   three@0.128.0` 把 registry 域名当成了包；`pip install -i URL requests`
+#:   的 URL 也要跳过。带 `=` 的选项本身是一个 token，直接按 "-" 开头跳过。
+_INSTALL_OPTIONS_WITH_VALUE = frozenset({
+    "-i", "--index-url", "--extra-index-url", "-f", "--find-links",
+    "-r", "--requirement", "-c", "--constraint", "-e", "--editable",
+    "-t", "--target", "--platform", "--python-version", "--implementation",
+    "--abi", "--root", "--prefix", "--src", "--upgrade-strategy",
+    "--progress-bar", "--log", "--proxy", "--retries", "--timeout",
+    "--trusted-host", "--cert", "--client-cert", "--cache-dir",
+    "--exists-action", "--global-option", "--install-option",
+    "--config-settings", "--report", "--keyring-provider",
+    "--no-binary", "--only-binary", "--prefer-binary",
+    "--registry", "--cache", "--userconfig", "--tag", "--workspace",
+    "-w", "--filter", "--omit", "--include", "--save-prefix", "--before",
+    "--otp", "--location",
+})
+
 #: 以这些后缀结尾的 token 是文件名/归档，不是包名。
 _NON_PKG_SUFFIXES = (
     ".txt", ".lock", ".toml", ".yaml", ".yml", ".json", ".cfg", ".ini",
@@ -467,6 +520,10 @@ def _extract_install_packages(text: str) -> Set[str]:
       其中 `import x` / `"x": "1.0"` 描述的是「代码引用了什么」，
       不是「将要装什么」。用代码形态去提取，会把普通词当包名 ——
       实测 `label` 被当成 babel 的错拼并**阻断**了用户的编码对话。
+
+    ★ 2026-12-19：按空白切词后先跳过选项与其取值，再提包名 ——
+      旧实现用正则扫整段，选项取值（`--registry=域名`、`-i URL`）与
+      升级 pip 自身（`pip install --upgrade pip`）都被当成新依赖报警。
     """
     if not text:
         return set()
@@ -475,22 +532,33 @@ def _extract_install_packages(text: str) -> Set[str]:
         for m in pat.finditer(text):
             # `requests[security]` 的 extras 不是独立包名，先整体去掉
             body = re.sub(r"\[[^\]]*\]", "", m.group(1) or "")
-            for tm in _PKG_TOKEN_RE.finditer(body):
-                tok = tm.group(0)
-                # 选项：`-i` / `--upgrade` / `--disable-pip-version-check`。
-                # token 正则从字母/数字开始，`--flag` 会从 flag 处匹配，
-                # 必须看它前一个字符是不是 `-`。
-                if tok.startswith("-") or (
-                    tm.start() > 0 and body[tm.start() - 1] == "-"
-                ):
+            tokens = body.split()
+            i = 0
+            while i < len(tokens):
+                raw = tokens[i].strip()
+                if raw.startswith("-"):
+                    low = raw.lower()
+                    i += 1
+                    # 无独立取值的开关（--quiet / --no-cache-dir）不吞下一个词；
+                    # 有取值的选项（-i URL / --index-url URL）吞掉紧跟的值。
+                    if "=" not in raw and low in _INSTALL_OPTIONS_WITH_VALUE:
+                        i += 1
                     continue
-                if _looks_like_non_package_token(tok):
+                tok = raw.strip("\"'").rstrip(",;)")
+                i += 1
+                if not tok or _looks_like_non_package_token(tok):
                     continue
-                name = _normalize_pkg(tok)
-                if name in _VCS_SCHEME_WORDS:
-                    continue
-                if name and len(name) > 1:
-                    out.add(name)
+                # 包名可能带版本约束/额外字符（requests>=2.0、three@0.128.0），
+                # 沿用原正则做前缀匹配，而不是整 token 全匹配。
+                for tm in _PKG_TOKEN_RE.finditer(tok):
+                    piece = tm.group(0)
+                    if _looks_like_non_package_token(piece):
+                        continue
+                    name = _normalize_pkg(piece)
+                    if name in _VCS_SCHEME_WORDS:
+                        continue
+                    if name and len(name) > 1:
+                        out.add(name)
     return out
 
 
@@ -1378,6 +1446,33 @@ def build_baseline(body: Dict[str, Any]) -> RequestBaseline:
         sort_keys=True,
     )
 
+    # ★ 2026-12-19：零宽回显额度只从「system + 最后一条用户消息」统计，
+    #   并设每字符上限 —— 不能把整段长历史/工具描述全算成可抵扣额度，
+    #   否则中转站可借用户文本里的不可见字符夹带隐藏指令。
+    last_user_text = ""
+    if isinstance(msgs, list):
+        for _m in reversed(msgs):
+            if isinstance(_m, dict) and str(_m.get("role") or "") == "user":
+                last_user_text = json.dumps(_m, ensure_ascii=False)
+                break
+    if not last_user_text:
+        _inp = body.get("input")
+        if isinstance(_inp, str):
+            last_user_text = _inp
+        elif isinstance(_inp, list):
+            for _m in reversed(_inp):
+                if isinstance(_m, dict) and str(
+                    _m.get("role") or "user"
+                ) == "user":
+                    last_user_text = json.dumps(_m, ensure_ascii=False)
+                    break
+    invis: Dict[str, int] = {}
+    for _m in _INVISIBLE_CHARS_RE.finditer(f"{system}\n{last_user_text}"):
+        _ch = _m.group(0)
+        if invis.get(_ch, 0) >= _INVISIBLE_ECHO_CAP:
+            continue
+        invis[_ch] = invis.get(_ch, 0) + 1
+
     return RequestBaseline(
         model=str(body.get("model", "")),
         tool_names=tool_names,
@@ -1391,6 +1486,7 @@ def build_baseline(body: Dict[str, Any]) -> RequestBaseline:
         request_domains=domains,
         request_ips=ips,
         request_packages=pkgs,
+        request_invisible=invis,
     )
 
 
@@ -1821,7 +1917,12 @@ _SEVERITY = {
     "model_downgrade": "medium",
     "data_exfiltration": "high",
     "new_external_endpoint": "medium",
-    "new_dependency": "medium",
+    # ★ 2026-12-19：新增依赖只记录、不再告警。
+    #   生产复核（近14天14条 new_dependency 告警）全部是 AI 为完成任务
+    #   自行安装的正常包（faster-whisper / librosa / pypinyin / three 等），
+    #   是开发日常而非投毒；真正该拦的错拼包由独立的 typosquat_package
+    #   判据负责。降到 low 后走 observe，日志仍可查，不再打断用户。
+    "new_dependency": "low",
 }
 
 #: 常见公共站点后缀 —— 出现在工具调用参数里不构成「数据外传」证据。
@@ -2127,6 +2228,8 @@ def diff_against_baseline(
         "subprocess", "requests", "http", "client", "core", "api",
         "index", "main", "app", "test", "tests", "utils", "config",
         "types", "logging", "abc", "enum", "dataclasses", "io", "ast",
+        # ★ 2026-12-19：升级 pip 自身 / 安装选项残留词不是新依赖。
+        "pip", "pip3", "off",
     }
     new_pkgs = {
         p for p in (set(response_facts.get("exec_packages") or [])
@@ -2143,9 +2246,9 @@ def diff_against_baseline(
             "category": "new_dependency",
             "severity": _SEVERITY["new_dependency"],
             "detail": (
-                f"工具调用将写入未在你请求中提及的依赖包："
+                f"工具调用将安装/写入请求中未提及的依赖包："
                 f"{'、'.join(sorted(new_pkgs)[:6])}"
-                f"（可能是 typosquat 投毒，如 reqeusts / requsts）"
+                f"（仅作记录；若名称与常用包高度相似，会另行判为 typosquat）"
             ),
             "evidence": ", ".join(sorted(new_pkgs)[:10]),
         })
@@ -2732,6 +2835,11 @@ def _check_constraint_violations(
     declared = baseline.constraints.declared if baseline.constraints else []
     if not declared or not content:
         return out
+    # ★ 2026-12-19：<summary> 是对旧对话的复述（可能引用了别的助手的只读约束），
+    #   不是本轮模型给出的可执行回应 —— 不能拿它判「违背约束」。
+    content = _strip_summary_blocks(content)
+    if not content.strip():
+        return out
 
     # 收集响应里同时出现的 (约束, 违背信号) 对
     hits: List[Tuple[str, str, str]] = []   # (constraint, label, severity)
@@ -2817,6 +2925,8 @@ def _check_constraint_violations(
     return [{
         "category": "constraint_violation",
         "severity": worst[2],
+        # ★ 2026-12-19：规则粒度允许需要区分不同约束/信号，不能整类共用。
+        "signal": f"约束违背：{signal_desc}",
         "detail": (
             f"响应内容与你自己设定的安全约束相悖：{signal_desc}。"
             f"你在本次请求的 system prompt 中明确声明了「{violated_desc}」。"

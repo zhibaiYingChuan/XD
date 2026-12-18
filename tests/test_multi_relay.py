@@ -1215,10 +1215,12 @@ class TestFrontendAndDesktopAreWired:
 
         cases = {
             # ★ 2026-10-22：port 是后加的专属入口端口（0 表示不单独分配）
-            "add_relay": ["name", "baseUrl", "apiKey", "port"],
+            # ★ 2026-12-19：sessionIdHeader 是逐家中转站的会话 ID 请求头（空=自动）
+            "add_relay": ["name", "baseUrl", "apiKey", "port", "sessionIdHeader"],
             "remove_relay": ["id"],
             "switch_relay": ["id"],
             "set_relay_port": ["id", "port"],
+            "set_relay_session_header": ["id", "sessionIdHeader"],
         }
         for cmd, expected in cases.items():
             # Rust 侧：命令函数的参数（排除 app: AppHandle）

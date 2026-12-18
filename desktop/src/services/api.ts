@@ -274,6 +274,8 @@ export interface PendingItem {
     evidence?: string;
     signal?: string;
   }>;
+  /** ★ 2026-12-19：点「始终允许此类」将永久放行的规则名列表（弹窗须完整展示） */
+  allow_always_rules?: string[];
   created_at: number;
   /** 等待截止时间戳（秒） */
   expires_at: number;
@@ -283,7 +285,7 @@ export interface PendingItem {
 
 export type PendingDecision = 'allow_once' | 'allow_always' | 'deny';
 
-/** 「始终允许」的高危判据（设置页可撤销）。 */
+/** 「始终允许此类」的高危规则（设置页可撤销；新版按规则粒度保存）。 */
 export interface DecisionAllowance {
   fingerprint: string;
   summary: string;
@@ -318,6 +320,10 @@ export interface ConfiguredRelay {
   port: number;
   /** 专属入口地址（可直接填进 AI 工具）；未分配时为空串。 */
   proxy_url: string;
+  /** ★ 2026-12-19：用户显式配置的会话 ID 请求头（空 = 自动）。 */
+  session_id_header: string;
+  /** 实际会发送的会话 ID 请求头（commandcode.ai 留空时为 CommandCode-Session-Id）。 */
+  session_id_header_effective: string;
   /** 这个端口此刻是否真的在监听（被占用/未启动时为 false）。 */
   listening: boolean;
   /**
@@ -431,6 +437,8 @@ export interface RelayConfig {
   enabled: boolean;
   /** ★ 2026-10-22：这家的专属入口端口；0 = 不单独分配（可选，老配置没有） */
   port?: number;
+  /** ★ 2026-12-19：会话 ID 请求头；空串 = 自动（commandcode.ai 走预设） */
+  session_id_header?: string;
 }
 
 export interface GuardConfig {
@@ -1093,7 +1101,7 @@ export const api = {
    *   就等于把原来那家覆盖掉 —— 多中转站在界面上看得见、
    *   在数据上永远只有一家，而用户毫无察觉。
    */
-  addRelay: (relay: { name: string; base_url: string; api_key: string; port?: number }) =>
+  addRelay: (relay: { name: string; base_url: string; api_key: string; port?: number; session_id_header?: string }) =>
     call<{ ok: boolean; id: string; total: number; port: number; proxy_url: string }>(
       'add_relay', 'POST', '/api/relays/configured', relay,
       undefined,
@@ -1110,6 +1118,7 @@ export const api = {
         baseUrl: relay.base_url,
         apiKey: relay.api_key,
         port: relay.port ?? 0,
+        sessionIdHeader: relay.session_id_header ?? '',
       }),
   /**
    * 给某一家分配 / 修改 / 取消专属入口端口（0 = 取消）。
@@ -1124,6 +1133,24 @@ export const api = {
       //   传 undefined 会发一个没有请求体的 POST，
       //   后端 Body(...) 校验直接 422 —— 界面上只看到「端口没设上」。
       { id, port }, TIMEOUT.NORMAL, { id, port }),
+  /**
+   * 设置某一家中转站的会话 ID 请求头（空串 = 自动/按域名预设）。
+   *
+   * ★ 与 setRelayPort 一样只改单个字段：配置接口里 others 的 Key 是掩码，
+   *   整体回传会把别家的真实 Key 覆盖掉。
+   */
+  setRelaySessionHeader: (id: string, sessionIdHeader: string) =>
+    call<{
+      ok: boolean;
+      id: string;
+      session_id_header: string;
+      session_id_header_effective: string;
+    }>(
+      'set_relay_session_header', 'POST',
+      '/api/relays/configured/session-header',
+      { id, session_id_header: sessionIdHeader },
+      TIMEOUT.NORMAL,
+      { id, sessionIdHeader }),
   /** 移除列表里的一家（不能移除当前启用项）。 */
   removeRelay: (id: string) =>
     call<{ ok: boolean; total: number }>(
@@ -1146,12 +1173,16 @@ export const api = {
    *   界面上回显的是掩码，把掩码回传会让引擎拿着 ``xxxx****yyyy``
    *   去请求，测出来必然是「Key 被拒绝」。
    */
-  testRelay: (baseUrl: string, apiKey?: string) =>
+  testRelay: (baseUrl: string, apiKey?: string, sessionIdHeader?: string) =>
     call<RelayTestResult>(
       'test_relay',
       'POST',
       '/api/relay/test',
-      { base_url: baseUrl, api_key: apiKey ?? '' },
+      {
+        base_url: baseUrl,
+        api_key: apiKey ?? '',
+        session_id_header: sessionIdHeader ?? '',
+      },
       TIMEOUT.PROBE,
     ),
   clearReputation: () =>

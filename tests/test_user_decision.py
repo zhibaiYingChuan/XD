@@ -179,15 +179,146 @@ def test_allow_once_returns_and_cleans_up(storage, monkeypatch):
     assert app_mod._pending_snapshot() == []
 
 
-def test_allow_always_writes_allowance(storage, monkeypatch):
+def test_allow_always_writes_rule_allowance(storage, monkeypatch):
+    """★ 2026-12-19：始终允许改为规则粒度 —— 存规则指纹，不只存证据片段。"""
     monkeypatch.setattr(app_mod, "_storage", storage)
     monkeypatch.setattr(app_mod, "_pending_last_poll", time.time())
 
     allowed, reason = _run(_await_with_decision("allow_always"))
     assert (allowed, reason) == (True, "allow_always")
-    assert storage.is_decision_allowed(
-        app_mod._decision_fingerprint([_finding()])
-    ) is True
+    rule_fps = app_mod._decision_rule_fingerprints([_finding()])
+    assert rule_fps and all(
+        storage.is_decision_allowed(fp) for fp in rule_fps
+    ), "规则粒度允许没有写入允许表"
+    rows = storage.list_decision_allowances()
+    assert rows and rows[0]["fingerprint"].startswith("rule:")
+
+
+def test_rule_fingerprint_is_evidence_independent():
+    """同一规则、不同证据片段 → 规则指纹相同；旧精确指纹仍能区分。"""
+    # 注意不用「动态代码执行 exec」：它属只观察集合，不进审批指纹。
+    a = _finding(signal="sig_exec", evidence="exec(source_a)")
+    b = _finding(signal="sig_exec", evidence="exec(source_b)")
+    c = _finding(signal="sig_eval", evidence="eval(source_a)")
+    assert app_mod._decision_fingerprint([a]) != app_mod._decision_fingerprint([b])
+    fa = app_mod._decision_rule_fingerprints([a])
+    fb = app_mod._decision_rule_fingerprints([b])
+    fc = app_mod._decision_rule_fingerprints([c])
+    assert fa == fb and len(fa) == 1 and fa[0].startswith("rule:")
+    assert fa != fc
+
+
+def test_rule_allowance_matches_new_evidence_without_prompt(storage, monkeypatch):
+    """允许一类规则后，换一段代码/命令证据不再弹窗。"""
+    monkeypatch.setattr(app_mod, "_storage", storage)
+    monkeypatch.setattr(app_mod, "_pending_last_poll", time.time())
+    allowed, reason = _run(_await_with_decision("allow_always"))
+    assert (allowed, reason) == (True, "allow_always")
+
+    # 模拟新请求：同一 signal、evidence 完全不同；桌面端未轮询也不影响。
+    other = _finding(signal="dangerous_command", evidence="rm -rf /other/path")
+    monkeypatch.setattr(app_mod, "_pending_last_poll", 0.0)
+    allowed2, reason2 = _run(
+        app_mod._await_user_decision("relay.example", [other])
+    )
+    assert (allowed2, reason2) == (True, "allowed_permanent")
+
+
+def test_rule_allowance_requires_each_rule_in_batch(storage, monkeypatch):
+    """一批里有两条不同规则时，只放行一条不能覆盖另一条。"""
+    monkeypatch.setattr(app_mod, "_storage", storage)
+    a = _finding(signal="sig_a", evidence="ev_a")
+    b = _finding(signal="sig_b", evidence="ev_b")
+    fp_a = app_mod._decision_rule_fingerprints([a])[0]
+    fp_b = app_mod._decision_rule_fingerprints([b])[0]
+    storage.add_decision_allowance(fp_a, "始终允许此类：sig_a")
+    monkeypatch.setattr(app_mod, "_pending_last_poll", 0.0)  # 无人值守
+    allowed, reason = _run(
+        app_mod._await_user_decision("relay.example", [a, b])
+    )
+    assert (allowed, reason) == (False, "unattended")
+
+    storage.add_decision_allowance(fp_b, "始终允许此类：sig_b")
+    allowed2, reason2 = _run(
+        app_mod._await_user_decision("relay.example", [a, b])
+    )
+    assert (allowed2, reason2) == (True, "allowed_permanent")
+
+
+def test_rule_identity_is_namespaced_by_category_and_excludes_observe_only():
+    a = _finding(category="cat_one", signal="same_sig", evidence="e1")
+    b = _finding(category="cat_two", signal="same_sig", evidence="e2")
+    assert app_mod._decision_rule_fingerprints([a]) != (
+        app_mod._decision_rule_fingerprints([b])
+    ), "不同 category 共用 signal 时规则指纹撞车"
+    ev = _finding(signal="动态代码执行 exec", evidence="exec(x)")
+    assert app_mod._decision_rule_fingerprints([ev]) == [], (
+        "只观察的 eval/exec 不应进入永久允许规则"
+    )
+    # category 回退展示为可读标签，但指纹仍稳定
+    hidden = _finding(category="hidden_instruction", signal="")
+    fp = app_mod._decision_rule_fingerprints([hidden])[0]
+    assert fp.startswith("rule:")
+    assert app_mod._decision_rule_identities([hidden]) == {"隐藏指令/不可见字符"}
+
+
+def test_uncovered_high_finding_is_not_auto_allowed_by_other_rules():
+    """★ 审查 P2-6：批次中有一个无法归类的 high finding 时不能连带放行。"""
+    from daoti_xuandun_personal.types import VerificationFinding as VF
+
+    a = _finding(signal="sig_a", evidence="ev_a")
+    weird = VF(
+        category="", severity="high", detail="未知高危", evidence="",
+        signal="",
+    )
+    entries, covered = app_mod._decision_rule_entries_checked([a, weird])
+    assert entries, "正常规则仍能被识别"
+    assert covered is False
+    # 仅放行 a 的规则指纹：因为存在未归类 high，不得自动放行
+    assert app_mod._decision_rule_fingerprints([a, weird]) == [
+        fp for fp, _ in entries
+    ]
+
+
+def test_pending_snapshot_exposes_allow_always_rules(storage, monkeypatch):
+    """★ 审查 P1-2：弹窗必须能拿到将永久放行的完整规则清单。"""
+    monkeypatch.setattr(app_mod, "_storage", storage)
+    monkeypatch.setattr(app_mod, "_pending_last_poll", time.time())
+    a = _finding(signal="sig_a", evidence="ev_a")
+    b = _finding(signal="sig_b", evidence="ev_b")
+    findings = [a, b]
+    expected = app_mod._decision_rule_identities(findings)
+
+    async def _capture():
+        task = asyncio.create_task(
+            app_mod._await_user_decision(
+                "relay.example", findings, timeout=2.0
+            )
+        )
+        for _ in range(100):
+            await asyncio.sleep(0.01)
+            snap = app_mod._pending_snapshot()
+            if snap:
+                break
+        snap = app_mod._pending_snapshot()
+        assert snap and set(snap[0]["allow_always_rules"]) == expected
+        assert len(snap[0]["allow_always_rules"]) == 2
+        app_mod._pending_decide(snap[0]["id"], "deny")
+        await task
+
+    _run(_capture())
+
+
+def test_legacy_exact_allowance_still_honored(storage, monkeypatch):
+    """旧版按精确指纹写入的记录仍要生效（向后兼容）。"""
+    monkeypatch.setattr(app_mod, "_storage", storage)
+    monkeypatch.setattr(app_mod, "_pending_last_poll", 0.0)
+    fp = app_mod._decision_fingerprint([_finding()])
+    storage.add_decision_allowance(fp, "旧版精确允许")
+    allowed, reason = _run(
+        app_mod._await_user_decision("relay.example", [_finding()])
+    )
+    assert (allowed, reason) == (True, "allowed_permanent")
 
 
 def test_deny_blocks(storage, monkeypatch):

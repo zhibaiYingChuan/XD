@@ -520,11 +520,119 @@ class TestEndpointLedger:
         for i in range(250):
             store.observe_endpoint(DOMAIN, f"host-{i}.io")
         store.set_endpoint_status(DOMAIN, "host-0.io", "confirmed")
+        # ★ 2026-12-19：set_endpoint_status 会刷新 last_seen（供迁移判定最近
+        #   一次用户结论），这里把时间调早，模拟它不在最近 200 条里的形态。
+        with store._conn:
+            store._conn.execute(
+                "UPDATE endpoint_allowance SET last_seen = first_seen "
+                "WHERE host = ?", ("host-0.io",)
+            )
         # 列表限量 200 拿不到最早那条，精确查询必须拿得到
         listed = {r["host"] for r in store.list_endpoints(DOMAIN)}
         assert "host-0.io" not in listed
         row = store.get_endpoint(DOMAIN, "host-0.io")
         assert row is not None and row["status"] == "confirmed"
+
+    def test_confirmation_shared_across_key_identities(self, store):
+        """★ 2026-12-19：同一家中转站换 Key 后，外部地址确认要共享。
+
+        relay_domain 形如 host#Key指纹；旧实现把指纹当独立台账键，
+        用户换一次 Key，确认过的地址又从头提示一遍。
+        """
+        key_a = "api.commandcode.ai#8b89391a"
+        key_b = "api.commandcode.ai#a81ec421"
+        store.observe_endpoint(key_a, "www.bing.com")
+        assert store.set_endpoint_status(key_a, "www.bing.com", "confirmed")
+
+        st = store.observe_endpoint(key_b, "www.bing.com")
+        assert st["status"] == "confirmed", (
+            f"换了 Key 后确认状态没共享：{st!r}"
+        )
+        assert st["is_first"] is False
+        got = store.get_endpoint(key_b, "www.bing.com")
+        assert got is not None and got["status"] == "confirmed"
+        rows = store.list_endpoints(key_b)
+        assert any(
+            r["host"] == "www.bing.com" and r["status"] == "confirmed"
+            for r in rows
+        )
+
+    def test_rejected_status_also_shared_across_key_identities(self, store):
+        key_a = "api.commandcode.ai#aaaa1111"
+        key_b = "api.commandcode.ai#bbbb2222"
+        store.observe_endpoint(key_a, "evil-upload.io")
+        store.set_endpoint_status(key_a, "evil-upload.io", "rejected")
+        st = store.observe_endpoint(key_b, "evil-upload.io")
+        assert st["status"] == "rejected", "换 Key 后用户的拒绝结论不该失效"
+
+    def test_legacy_suffixed_rows_are_migrated_to_host_scope(self, tmp_path):
+        """旧库里的 host#Key指纹 行启动迁移时合并到主机维度。"""
+        s = PersonalStorage(tmp_path / "ep_migrate.db")
+        try:
+            with s._conn:
+                s._conn.executemany(
+                    """INSERT INTO endpoint_allowance
+                       (relay_domain, host, status, seen_count,
+                        first_seen, last_seen)
+                       VALUES (?,?,?,?,?,?)""",
+                    [
+                        ("api.commandcode.ai#aaa", "www.bing.com",
+                         "auto", 2, 100.0, 200.0),
+                        ("api.commandcode.ai#bbb", "www.bing.com",
+                         "confirmed", 3, 150.0, 300.0),
+                    ],
+                )
+            s._migrate_endpoint_scopes()
+            rows = s.list_endpoints()
+            assert len(rows) == 1, f"旧多身份行未合并：{rows!r}"
+            row = rows[0]
+            assert row["relay_domain"] == "api.commandcode.ai"
+            assert row["status"] == "confirmed", (
+                "用户判定（confirmed）在合并时被 auto 行覆盖"
+            )
+            assert row["seen_count"] == 5
+            assert row["first_seen"] == 100.0
+            assert row["last_seen"] == 300.0
+            # 迁移后换任意 Key 新身份都能读到确认状态
+            assert s.get_endpoint(
+                "api.commandcode.ai#ccc", "www.bing.com"
+            )["status"] == "confirmed"
+        finally:
+            s.close()
+
+    def test_scope_empty_inputs_are_noop(self, store):
+        assert store.observe_endpoint("#abc", "weird.io") is None
+        assert store.observe_endpoint("  #  ", "weird.io") is None
+        assert store.observe_endpoint(DOMAIN, "") is None
+        assert store.set_endpoint_status("#abc", "weird.io", "confirmed") is False
+
+    def test_migration_runs_on_startup_and_is_idempotent(self, tmp_path):
+        db = tmp_path / "ep_startup.db"
+        s = PersonalStorage(db)
+        with s._conn:
+            s._conn.executemany(
+                """INSERT INTO endpoint_allowance
+                   (relay_domain, host, status, seen_count,
+                    first_seen, last_seen)
+                   VALUES (?,?,?,?,?,?)""",
+                [
+                    ("api.commandcode.ai#a", "x.io", "confirmed", 1, 10.0, 20.0),
+                    ("api.commandcode.ai#b", "x.io", "auto", 2, 30.0, 40.0),
+                ],
+            )
+        s.close()
+
+        s2 = PersonalStorage(db)
+        try:
+            rows = s2.list_endpoints()
+            assert len(rows) == 1 and rows[0]["status"] == "confirmed"
+            assert rows[0]["seen_count"] == 3
+            # 手动再跑一次迁移必须 no-op（不能重复累加计数）
+            s2._migrate_endpoint_scopes()
+            rows2 = s2.list_endpoints()
+            assert len(rows2) == 1 and rows2[0]["seen_count"] == 3
+        finally:
+            s2.close()
 
 
 # ══════════════════════════════════════════════════════════════
